@@ -1,0 +1,442 @@
+/// AST node definitions for parsed WebAssembly Component Model WIT documents.
+namespace wit_parser
+
+/// A validated WIT kebab-case identifier paired with its source span.
+@derive(Eq, Show)
+pub struct AstId {
+    pub name: str,
+    pub span: Span,
+}
+
+/// Raw doc comment lines collected immediately before a WIT declaration.
+@derive(Eq, Show)
+pub struct AstDocs {
+    pub raw_comments: Vec<str>,
+    pub span: Span,
+}
+
+/// Create an empty `AstDocs`.
+pub fn AstDocs.empty() -> AstDocs {
+    AstDocs { raw_comments: [], span: Span.unknown() }
+}
+
+/// Normalized documentation attached to a resolved WIT item.
+@derive(Eq, Show)
+pub struct Docs {
+    pub contents: Option<str>,
+}
+
+/// Create an empty `Docs`.
+pub fn Docs.empty() -> Docs {
+    Docs { contents: .None }
+}
+
+/// Return true if no documentation is attached.
+pub fn Docs.is_empty(d: Docs) -> bool {
+    d.contents.is_none()
+}
+
+/// Normalize raw `///` and `/** ... */` doc comments into a clean `Docs` block.
+pub fn normalize_docs(ast_docs: AstDocs) -> Docs {
+    if ast_docs.raw_comments.is_empty() {
+        return Docs.empty()
+    }
+    let lines: Vec<str> = []
+    for raw in ast_docs.raw_comments {
+        if raw.starts_with("/**") && raw.ends_with("*/") && raw.len() >= 5u64 {
+            let inner: str = raw[3u64..(raw.len() - 2u64)].clone()
+            let parts: Vec<str> = inner.split("\n")
+            for part in parts {
+                let cleaned: str = trim_trailing_ws_cr(part)
+                lines.push(move cleaned)
+            }
+        } else if raw.starts_with("///") {
+            let inner: view str = raw[3u64..raw.len()]
+            let cleaned: str = trim_trailing_ws_cr(inner)
+            lines.push(move cleaned)
+        } else {
+            let cleaned: str = trim_trailing_ws_cr(raw)
+            lines.push(move cleaned)
+        }
+    }
+
+    // Find minimum leading ASCII whitespace across non-empty lines.
+    let has_non_empty: bool = false
+    let min_ws: u64 = 0u64
+    for line in lines {
+        if !line.is_empty() {
+            let ws: u64 = count_leading_ascii_ws(line)
+            if !has_non_empty || ws < min_ws {
+                min_ws = ws
+                has_non_empty = true
+            }
+        }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = lines.len()
+    let i: u64 = 0u64
+    while i < n {
+        let line: view str = lines[i]
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        if !line.is_empty() {
+            let cut: u64 = if min_ws <= line.len() { min_ws } else { line.len() }
+            out.push_str(line[cut..line.len()])
+        }
+        i += 1u64
+    }
+
+    // Trim trailing blank newlines.
+    let text: str = out.to_str() ?? ""
+    let end: u64 = text.len()
+    while end > 0u64 && text.byte(end - 1u64) == '\n' {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        Docs { contents: .Some("") }
+    } else {
+        Docs { contents: .Some(text[0u64..end].clone()) }
+    }
+}
+
+priv fn trim_trailing_ws_cr(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 {
+        let b: u8 = s.byte(end - 1u64)
+        if b == ' ' || b == '\t' || b == '\r' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end].clone()
+}
+
+priv fn count_leading_ascii_ws(s: str) -> u64 {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == ' ' || b == '\t' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Feature/stability/metadata gate attribute (`@since`, `@unstable`, `@deprecated`, `@external-id`).
+@derive(Eq, Show)
+pub enum AstAttribute {
+    Since { pub span: Span, pub version: SemVer },
+    Unstable { pub span: Span, pub feature: AstId },
+    Deprecated { pub span: Span, pub version: SemVer },
+    ExternalId { pub span: Span, pub id: str },
+}
+
+/// Parsed package identifier `namespace:name[@version]`.
+@derive(Eq, Show)
+pub struct AstPackageName {
+    pub docs: AstDocs,
+    pub span: Span,
+    pub ns: AstId,
+    pub name: AstId,
+    pub version: Option<SemVer>,
+}
+
+/// Reference path to a local interface/world or a foreign package item (`ns:pkg/item[@ver]`).
+@derive(Eq, Show)
+pub enum AstUsePath {
+    Id(AstId),
+    Package { pub pkg: AstPackageName, pub name: AstId },
+}
+
+/// Extract the terminal interface/world identifier from an `AstUsePath`.
+pub fn AstUsePath.target_name(p: AstUsePath) -> AstId {
+    match p {
+        .Id(id) => id.clone(),
+        .Package { name, .. } => name.clone(),
+    }
+}
+
+/// Single item inside `use path.{ a, b as c };`.
+@derive(Eq, Show)
+pub struct AstUseName {
+    pub name: AstId,
+    pub as_name: Option<AstId>,
+}
+
+/// `use path.{ a, b as c };` inside an interface or world.
+@derive(Eq, Show)
+pub struct AstUse {
+    pub span: Span,
+    pub attrs: Vec<AstAttribute>,
+    pub from: AstUsePath,
+    pub names: Vec<AstUseName>,
+}
+
+/// Top-level `use path [as alias];` in a WIT file.
+@derive(Eq, Show)
+pub struct AstTopUse {
+    pub span: Span,
+    pub attrs: Vec<AstAttribute>,
+    pub item: AstUsePath,
+    pub as_name: Option<AstId>,
+}
+
+/// Rename entry inside `include world with { old as new }`.
+@derive(Eq, Show)
+pub struct AstIncludeName {
+    pub name: AstId,
+    pub as_name: AstId,
+}
+
+/// `include world-ref [with { a as b }]` inside a world.
+@derive(Eq, Show)
+pub struct AstInclude {
+    pub span: Span,
+    pub attrs: Vec<AstAttribute>,
+    pub from: AstUsePath,
+    pub names: Vec<AstIncludeName>,
+}
+
+/// Property accessor kind (`get` or `set`).
+@derive(Copy, Eq, Show)
+pub enum AccessorKind {
+    Getter,
+    Setter,
+}
+
+/// A named function parameter or named return value (`name: type`).
+@derive(Eq, Show)
+pub struct AstParam {
+    pub name: AstId,
+    pub ty: AstType,
+}
+
+/// Function return signature: void, single anonymous type `-> T`, or named/multi-return `-> (a: T, b: U)`.
+@derive(Eq, Show)
+pub enum AstResults {
+    Empty,
+    Anon(AstType),
+    Named(Vec<AstParam>),
+}
+
+/// Parsed function signature `[async] (func | get | set)(...) [-> ...]`.
+@derive(Eq, Show)
+pub struct AstFunc {
+    pub span: Span,
+    pub is_async: bool,
+    pub accessor: Option<AccessorKind>,
+    pub params: Vec<AstParam>,
+    pub results: AstResults,
+}
+
+/// Named function declaration (`name: func(...) -> ...;`).
+@derive(Eq, Show)
+pub struct AstNamedFunc {
+    pub docs: AstDocs,
+    pub attrs: Vec<AstAttribute>,
+    pub name: AstId,
+    pub func: AstFunc,
+}
+
+/// Function declared inside a `resource name { ... }` body.
+@derive(Eq, Show)
+pub enum AstResourceFunc {
+    Method(AstNamedFunc),
+    Static(AstNamedFunc),
+    Constructor(AstNamedFunc),
+}
+
+/// Field of a `record` type definition.
+@derive(Eq, Show)
+pub struct AstRecordField {
+    pub docs: AstDocs,
+    pub name: AstId,
+    pub ty: AstType,
+}
+
+/// Case of a `variant` type definition.
+@derive(Eq, Show)
+pub struct AstVariantCase {
+    pub docs: AstDocs,
+    pub name: AstId,
+    pub ty: Option<AstType>,
+}
+
+/// Case of an `enum` type definition.
+@derive(Eq, Show)
+pub struct AstEnumCase {
+    pub docs: AstDocs,
+    pub name: AstId,
+}
+
+/// Flag entry of a `flags` type definition.
+@derive(Eq, Show)
+pub struct AstFlag {
+    pub docs: AstDocs,
+    pub name: AstId,
+}
+
+/// Parsed WIT type expression.
+@derive(Eq, Show)
+pub enum AstType {
+    Bool(Span),
+    U8(Span),
+    U16(Span),
+    U32(Span),
+    U64(Span),
+    S8(Span),
+    S16(Span),
+    S32(Span),
+    S64(Span),
+    F32(Span),
+    F64(Span),
+    Char(Span),
+    String(Span),
+    ErrorContext(Span),
+    Name(AstId),
+    List { pub span: Span, pub ty: std.Box<AstType> },
+    FixedLengthList { pub span: Span, pub ty: std.Box<AstType>, pub size: u32 },
+    Map { pub span: Span, pub key: std.Box<AstType>, pub value: std.Box<AstType> },
+    Option { pub span: Span, pub ty: std.Box<AstType> },
+    Result { pub span: Span, pub ok: Option<std.Box<AstType>>, pub err: Option<std.Box<AstType>> },
+    Tuple { pub span: Span, pub types: Vec<AstType> },
+    Future { pub span: Span, pub ty: Option<std.Box<AstType>> },
+    Stream { pub span: Span, pub ty: Option<std.Box<AstType>> },
+    Own { pub span: Span, pub resource: AstId },
+    Borrow { pub span: Span, pub resource: AstId },
+    Record { pub span: Span, pub fields: Vec<AstRecordField> },
+    Variant { pub span: Span, pub cases: Vec<AstVariantCase> },
+    Enum { pub span: Span, pub cases: Vec<AstEnumCase> },
+    Flags { pub span: Span, pub flags: Vec<AstFlag> },
+    Resource { pub span: Span, pub funcs: Vec<AstResourceFunc> },
+}
+
+/// Return the source `Span` of an `AstType`.
+pub fn AstType.span(t: AstType) -> Span {
+    match t {
+        .Bool(s) => s,
+        .U8(s) => s,
+        .U16(s) => s,
+        .U32(s) => s,
+        .U64(s) => s,
+        .S8(s) => s,
+        .S16(s) => s,
+        .S32(s) => s,
+        .S64(s) => s,
+        .F32(s) => s,
+        .F64(s) => s,
+        .Char(s) => s,
+        .String(s) => s,
+        .ErrorContext(s) => s,
+        .Name(id) => id.span,
+        .List { span, .. } => span,
+        .FixedLengthList { span, .. } => span,
+        .Map { span, .. } => span,
+        .Option { span, .. } => span,
+        .Result { span, .. } => span,
+        .Tuple { span, .. } => span,
+        .Future { span, .. } => span,
+        .Stream { span, .. } => span,
+        .Own { span, .. } => span,
+        .Borrow { span, .. } => span,
+        .Record { span, .. } => span,
+        .Variant { span, .. } => span,
+        .Enum { span, .. } => span,
+        .Flags { span, .. } => span,
+        .Resource { span, .. } => span,
+    }
+}
+
+/// Named type definition (`type`, `record`, `variant`, `enum`, `flags`, `resource`).
+@derive(Eq, Show)
+pub struct AstTypeDef {
+    pub docs: AstDocs,
+    pub attrs: Vec<AstAttribute>,
+    pub name: AstId,
+    pub ty: AstType,
+}
+
+/// Item declared inside an `interface { ... }` block.
+@derive(Eq, Show)
+pub enum AstInterfaceItem {
+    TypeDef(AstTypeDef),
+    Func(AstNamedFunc),
+    Use(AstUse),
+}
+
+/// Top-level `interface name { ... }` declaration.
+@derive(Eq, Show)
+pub struct AstInterface {
+    pub docs: AstDocs,
+    pub attrs: Vec<AstAttribute>,
+    pub name: AstId,
+    pub items: Vec<AstInterfaceItem>,
+}
+
+/// Target of a world `import` or `export` statement.
+@derive(Eq, Show)
+pub enum AstExternKind {
+    /// Inline interface: `import foo: interface { ... }`
+    Interface { pub name: AstId, pub items: Vec<AstInterfaceItem> },
+    /// Direct interface reference: `import foo;` or `import ns:pkg/iface@1.0.0;`
+    Path { pub path: AstUsePath },
+    /// Labeled interface reference: `import label: iface;` or `import label: ns:pkg/iface;`
+    NamedPath { pub name: AstId, pub path: AstUsePath },
+    /// Freestanding world function: `import f: func(...) -> ...;`
+    Func { pub name: AstId, pub func: AstFunc },
+}
+
+/// Return the primary source `Span` of an `AstExternKind`.
+pub fn AstExternKind.span(k: AstExternKind) -> Span {
+    match k {
+        .Interface { name, .. } => name.span,
+        .Path { path } => match path {
+            .Id(id) => id.span,
+            .Package { name, .. } => name.span,
+        },
+        .NamedPath { name, .. } => name.span,
+        .Func { name, .. } => name.span,
+    }
+}
+
+/// Item declared inside a `world { ... }` block.
+@derive(Eq, Show)
+pub enum AstWorldItem {
+    Import { pub docs: AstDocs, pub attrs: Vec<AstAttribute>, pub kind: AstExternKind },
+    Export { pub docs: AstDocs, pub attrs: Vec<AstAttribute>, pub kind: AstExternKind },
+    Use(AstUse),
+    TypeDef(AstTypeDef),
+    Include(AstInclude),
+}
+
+/// Top-level `world name { ... }` declaration.
+@derive(Eq, Show)
+pub struct AstWorld {
+    pub docs: AstDocs,
+    pub attrs: Vec<AstAttribute>,
+    pub name: AstId,
+    pub items: Vec<AstWorldItem>,
+}
+
+/// Top-level declaration inside a WIT file or nested package block.
+@derive(Eq, Show)
+pub enum AstTopItem {
+    Interface(AstInterface),
+    World(AstWorld),
+    Use(AstTopUse),
+    Package(AstDocument),
+}
+
+/// Parsed single WIT source document (or nested `package ns:name { ... }` block).
+@derive(Eq, Show)
+pub struct AstDocument {
+    pub file: str,
+    pub package_id: Option<AstPackageName>,
+    pub items: Vec<AstTopItem>,
+}

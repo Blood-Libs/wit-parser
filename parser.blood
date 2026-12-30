@@ -1,0 +1,980 @@
+/// Recursive-descent parser for WebAssembly Component Model WIT IDL documents.
+/// Produces an `AstDocument` with full span preservation, doc comments, gate attributes,
+/// nested packages, resources, accessors, multi/named returns, and `MAX_DEPTH = 64` guards.
+namespace wit_parser
+
+/// Internal parser cursor over a tokenized WIT document.
+priv struct Parser {
+    priv file: str,
+    priv src: str,
+    priv tokens: Vec<Token>,
+    priv pos: u64,
+}
+
+priv fn Parser.new(file: str, src: str, move tokens: Vec<Token>) -> Parser {
+    Parser { file: file.clone(), src: src.clone(), tokens, pos: 0u64 }
+}
+
+priv fn Parser.eof_span(p: Parser) -> Span {
+    let n: u64 = p.src.len()
+    Span.new(n, n)
+}
+
+/// Peek at the next raw token (including `DocComment`).
+priv fn Parser.peek_raw(p: Parser) -> Token {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos]
+    } else {
+        Token { kind: .Eof, span: p.eof_span() }
+    }
+}
+
+/// Advance past any `DocComment` tokens and return the next significant token without consuming it.
+priv fn Parser.skip_docs(mut p: Parser) {
+    while p.pos < p.tokens.len() && p.tokens[p.pos].kind == .DocComment {
+        p.pos += 1u64
+    }
+}
+
+/// Peek at the next non-doc token without mutating `p`.
+priv fn Parser.peek(p: Parser) -> Token {
+    let i: u64 = p.pos
+    let n: u64 = p.tokens.len()
+    while i < n && p.tokens[i].kind == .DocComment {
+        i += 1u64
+    }
+    if i < n {
+        p.tokens[i]
+    } else {
+        Token { kind: .Eof, span: p.eof_span() }
+    }
+}
+
+/// Consume and return the next non-doc token.
+priv fn Parser.next(mut p: Parser) -> Token {
+    p.skip_docs()
+    if p.pos < p.tokens.len() {
+        let tok: Token = p.tokens[p.pos]
+        if tok.kind != .Eof {
+            p.pos += 1u64
+        }
+        tok
+    } else {
+        Token { kind: .Eof, span: p.eof_span() }
+    }
+}
+
+/// Consume the next non-doc token if it matches `kind`.
+priv fn Parser.eat(mut p: Parser, kind: TokenKind) -> bool {
+    let saved: u64 = p.pos
+    let tok: Token = p.next()
+    if tok.kind == kind {
+        true
+    } else {
+        p.pos = saved
+        false
+    }
+}
+
+/// Expect and consume a specific `TokenKind`, returning its `Span` or failing with `SyntaxError`.
+priv fn Parser.expect(mut p: Parser, kind: TokenKind) -> Span fails { WitError } {
+    let tok: Token = p.next()
+    if tok.kind == kind {
+        tok.span
+    } else {
+        let exp: str = kind.describe()
+        let got: str = tok.kind.describe()
+        fail wit_error_at(.SyntaxError, "expected ${exp}, found ${got}", p.file, p.src, tok.span.start, tok.span.end)
+    }
+}
+
+/// Borrow the source text slice of a token `Span`.
+priv fn Parser.slice(p: Parser, span: Span) -> str {
+    if span.start <= span.end && span.end <= p.src.len() {
+        p.src[span.start..span.end].clone()
+    } else {
+        ""
+    }
+}
+
+/// Collect any contiguous leading `DocComment` tokens at the current position.
+priv fn Parser.parse_docs(mut p: Parser) -> AstDocs {
+    let raw: Vec<str> = []
+    let span: Span = Span.unknown()
+    while p.pos < p.tokens.len() && p.tokens[p.pos].kind == .DocComment {
+        let tok: Token = p.tokens[p.pos]
+        p.pos += 1u64
+        raw.push(p.slice(tok.span))
+        span = Span.merge(span, tok.span)
+    }
+    AstDocs { raw_comments: raw, span }
+}
+
+/// Parse a validated WIT identifier (`Id` or `%keyword` `ExplicitId`).
+priv fn Parser.parse_id(mut p: Parser) -> AstId fails { WitError } {
+    let tok: Token = p.next()
+    match tok.kind {
+        .Id => {
+            let name: str = p.slice(tok.span)
+            check_valid_id(name, p.file, p.src, tok.span)?
+            AstId { name, span: tok.span }
+        }
+        .ExplicitId => {
+            let full: str = p.slice(tok.span)
+            let stripped: str = if full.len() > 1u64 { full[1u64..full.len()].clone() } else { "" }
+            check_valid_id(stripped, p.file, p.src, tok.span)?
+            AstId { name: stripped, span: tok.span }
+        }
+        _ => {
+            let got: str = tok.kind.describe()
+            fail wit_error_at(.SyntaxError, "expected an identifier, found ${got}", p.file, p.src, tok.span.start, tok.span.end)
+        }
+    }
+}
+
+/// Expect an identifier matching `expected` exactly.
+priv fn Parser.expect_word(mut p: Parser, expected: str) -> Span fails { WitError } {
+    let id: AstId = p.parse_id()?
+    if id.name != expected {
+        fail wit_error_at(.SyntaxError, "expected `${expected}`, found `${id.name}`", p.file, p.src, id.span.start, id.span.end)
+    }
+    id.span
+}
+
+/// Return true if `k` can appear as an alphanumeric/hyphen token inside a SemVer pre-release or build tag.
+priv fn is_semver_part_token(k: TokenKind) -> bool {
+    match k {
+        .Id | .Integer | .Minus => true,
+        .KwPackage | .KwInterface | .KwWorld | .KwUse | .KwType | .KwRecord | .KwVariant
+        | .KwEnum | .KwFlags | .KwResource | .KwFunc | .KwImport | .KwExport | .KwInclude
+        | .KwWith | .KwAs | .KwFrom | .KwStatic | .KwConstructor | .KwBorrow | .KwOwn
+        | .KwList | .KwMap | .KwOption | .KwResult | .KwTuple | .KwFuture | .KwStream
+        | .KwErrorContext | .KwU8 | .KwU16 | .KwU32 | .KwU64 | .KwS8 | .KwS16 | .KwS32
+        | .KwS64 | .KwF32 | .KwF64 | .KwBool | .KwChar | .KwString | .KwAsync => true,
+        _ => false,
+    }
+}
+
+/// Consume optional contiguous SemVer pre-release (`-`) or build (`+`) segments without spaces.
+priv fn Parser.eat_semver_tail(mut p: Parser, prefix: TokenKind, cur_end: u64) -> u64 {
+    let next_raw: Token = p.peek_raw()
+    if next_raw.kind != prefix || next_raw.span.start != cur_end {
+        return cur_end
+    }
+    p.pos += 1u64
+    let end_pos: u64 = next_raw.span.end
+    loop {
+        let t1: Token = p.peek_raw()
+        if t1.span.start != end_pos {
+            break end_pos
+        }
+        if is_semver_part_token(t1.kind) {
+            p.pos += 1u64
+            end_pos = t1.span.end
+        } else if t1.kind == .Period {
+            // Only consume `.` as part of SemVer if immediately followed by a valid SemVer part token
+            // (so `use a:b/c@1.0.0-a.{t};` stops before `.{`).
+            if p.pos + 1u64 < p.tokens.len() {
+                let t2: Token = p.tokens[p.pos + 1u64]
+                if t2.span.start == t1.span.end && is_semver_part_token(t2.kind) {
+                    p.pos += 2u64
+                    end_pos = t2.span.end
+                } else {
+                    break end_pos
+                }
+            } else {
+                break end_pos
+            }
+        } else {
+            break end_pos
+        }
+    }
+}
+
+/// Parse a SemVer version `major.minor.patch[-pre][+build]`.
+priv fn Parser.parse_version(mut p: Parser) -> (Span, SemVer) fails { WitError } {
+    let maj_span: Span = p.expect(.Integer)?
+    let d1: Span = p.expect(.Period)?
+    let min_span: Span = p.expect(.Integer)?
+    let d2: Span = p.expect(.Period)?
+    let pat_span: Span = p.expect(.Integer)?
+    if d1.start != maj_span.end || min_span.start != d1.end || d2.start != min_span.end || pat_span.start != d2.end {
+        fail wit_error_at(.SyntaxError, "unexpected whitespace inside semver version", p.file, p.src, maj_span.start, pat_span.end)
+    }
+    let end_pos: u64 = p.eat_semver_tail(.Minus, pat_span.end)
+    end_pos = p.eat_semver_tail(.Plus, end_pos)
+    let span: Span = Span.new(maj_span.start, end_pos)
+    let raw: str = p.slice(span)
+    let ver: SemVer = SemVer.parse_at(raw, p.file, p.src, span.start, span.end)?
+    (span, ver)
+}
+
+/// Parse optional `@semver` suffix.
+priv fn Parser.parse_opt_version(mut p: Parser) -> Option<(Span, SemVer)> fails { WitError } {
+    if p.eat(.At) {
+        let pair: (Span, SemVer) = p.parse_version()?
+        .Some(pair)
+    } else {
+        .None
+    }
+}
+
+/// Parse zero or more `@since(...)`, `@unstable(...)`, `@deprecated(...)`, `@external-id(...)` attributes.
+priv fn Parser.parse_attributes(mut p: Parser) -> Vec<AstAttribute> fails { WitError } {
+    let attrs: Vec<AstAttribute> = []
+    while p.eat(.At) {
+        let id: AstId = p.parse_id()?
+        if id.name == "since" {
+            let _: Span = p.expect(.LParen)?
+            let _: Span = p.expect_word("version")?
+            let _: Span = p.expect(.Equals)?
+            let (_, ver): (Span, SemVer) = p.parse_version()?
+            let _: Span = p.expect(.RParen)?
+            attrs.push(.Since { span: id.span, version: ver })
+        } else if id.name == "unstable" {
+            let _: Span = p.expect(.LParen)?
+            let _: Span = p.expect_word("feature")?
+            let _: Span = p.expect(.Equals)?
+            let feat: AstId = p.parse_id()?
+            let _: Span = p.expect(.RParen)?
+            attrs.push(.Unstable { span: id.span, feature: feat })
+        } else if id.name == "deprecated" {
+            let _: Span = p.expect(.LParen)?
+            let _: Span = p.expect_word("version")?
+            let _: Span = p.expect(.Equals)?
+            let (_, ver): (Span, SemVer) = p.parse_version()?
+            let _: Span = p.expect(.RParen)?
+            attrs.push(.Deprecated { span: id.span, version: ver })
+        } else if id.name == "external-id" {
+            let _: Span = p.expect(.LParen)?
+            let lit_span: Span = p.expect(.StringLit)?
+            let _: Span = p.expect(.RParen)?
+            let val: str = decode_string_literal(p.file, p.src, lit_span)?
+            attrs.push(.ExternalId { span: id.span, id: val })
+        } else {
+            fail wit_error_at(.SyntaxError, "unknown attribute `@${id.name}`", p.file, p.src, id.span.start, id.span.end)
+        }
+    }
+    attrs
+}
+
+/// Reject `@external-id` where forbidden by WIT (interfaces, worlds, includes).
+priv fn reject_external_id(p: Parser, attrs: [AstAttribute], what: str) fails { WitError } {
+    for attr in attrs {
+        if attr is .ExternalId { span, .. } {
+            fail wit_error_at(.ValidationError, "@external-id is not allowed on ${what}", p.file, p.src, span.start, span.end)
+        }
+    }
+}
+
+/// Parse `namespace:name[@version]`.
+priv fn Parser.parse_package_name(mut p: Parser, move docs: AstDocs) -> AstPackageName fails { WitError } {
+    let ns: AstId = p.parse_id()?
+    let _: Span = p.expect(.Colon)?
+    let name: AstId = p.parse_id()?
+    let ver_opt: Option<(Span, SemVer)> = p.parse_opt_version()?
+    let end_pos: u64 = match ver_opt {
+        .Some((vs, _)) => vs.end,
+        .None => name.span.end,
+    }
+    let version: Option<SemVer> = match ver_opt {
+        .Some((_, v)) => .Some(v),
+        .None => .None,
+    }
+    AstPackageName {
+        docs,
+        span: Span.new(ns.span.start, end_pos),
+        ns,
+        name,
+        version,
+    }
+}
+
+/// Parse a `UsePath`: either `foo` or `ns:pkg/item[@version]`.
+priv fn Parser.parse_use_path(mut p: Parser) -> AstUsePath fails { WitError } {
+    let id: AstId = p.parse_id()?
+    if p.eat(.Colon) {
+        let pkg_name: AstId = p.parse_id()?
+        let _: Span = p.expect(.Slash)?
+        let item_name: AstId = p.parse_id()?
+        let ver_opt: Option<(Span, SemVer)> = p.parse_opt_version()?
+        let version: Option<SemVer> = match ver_opt {
+            .Some((_, v)) => .Some(v),
+            .None => .None,
+        }
+        let pkg_span: Span = Span.new(id.span.start, pkg_name.span.end)
+        .Package {
+            pkg: AstPackageName {
+                docs: AstDocs.empty(),
+                span: pkg_span,
+                ns: id,
+                name: pkg_name,
+                version,
+            },
+            name: item_name,
+        }
+    } else {
+        .Id(id)
+    }
+}
+
+/// Try to consume `get` or `set` when followed immediately by `(`.
+priv fn Parser.eat_accessor(mut p: Parser) -> Option<(Span, AccessorKind)> {
+    let saved: u64 = p.pos
+    let tok: Token = p.next()
+    if tok.kind != .Id {
+        p.pos = saved
+        return .None
+    }
+    let word: str = p.slice(tok.span)
+    let kind_opt: Option<AccessorKind> = if word == "get" {
+        .Some(.Getter)
+    } else if word == "set" {
+        .Some(.Setter)
+    } else {
+        .None
+    }
+    let .Some(ak) = kind_opt else {
+        p.pos = saved
+        return .None
+    }
+    if p.peek().kind != .LParen {
+        p.pos = saved
+        return .None
+    }
+    .Some((tok.span, ak))
+}
+
+/// Parse parameter list `(a: T, b: U)` (after `(` has been consumed) until `)`.
+priv fn Parser.parse_params_until_rparen(mut p: Parser, depth: u64) -> Vec<AstParam> fails { WitError } {
+    let params: Vec<AstParam> = []
+    loop {
+        let _: AstDocs = p.parse_docs()
+        if p.eat(.RParen) {
+            break params
+        }
+        let name: AstId = p.parse_id()?
+        let _: Span = p.expect(.Colon)?
+        let ty: AstType = p.parse_type(depth)?
+        params.push(AstParam { name, ty })
+        if !p.eat(.Comma) {
+            let _: Span = p.expect(.RParen)?
+            break params
+        }
+    }
+}
+
+/// Parse a function signature: `[async] (func | get | set)(...) [-> T | -> (a: T, ...)]`.
+priv fn Parser.parse_func(mut p: Parser, depth: u64) -> AstFunc fails { WitError } {
+    let is_async: bool = p.eat(.KwAsync)
+    let acc_opt: Option<(Span, AccessorKind)> = if is_async { .None } else { p.eat_accessor() }
+    let (span, accessor): (Span, Option<AccessorKind>) = match acc_opt {
+        .Some((s, ak)) => (s, .Some(ak)),
+        .None => (p.expect(.KwFunc)?, .None),
+    }
+    let _: Span = p.expect(.LParen)?
+    let params: Vec<AstParam> = p.parse_params_until_rparen(depth)?
+    let results: AstResults = if p.eat(.RArrow) {
+        if p.eat(.LParen) {
+            let named: Vec<AstParam> = p.parse_params_until_rparen(depth)?
+            if named.is_empty() {
+                .Empty
+            } else {
+                .Named(named)
+            }
+        } else {
+            .Anon(p.parse_type(depth)?)
+        }
+    } else {
+        .Empty
+    }
+    AstFunc { span, is_async, accessor, params, results }
+}
+
+/// Parse a WIT type expression with recursion depth guard `MAX_DEPTH = 64`.
+priv fn Parser.parse_type(mut p: Parser, depth: u64) -> AstType fails { WitError } {
+    let tok: Token = p.next()
+    if depth >= MAX_DEPTH {
+        fail wit_error_at(.DepthLimitExceeded, "type nesting depth exceeds limit (64)", p.file, p.src, tok.span.start, tok.span.end)
+    }
+    match tok.kind {
+        .KwBool => .Bool(tok.span),
+        .KwU8 => .U8(tok.span),
+        .KwU16 => .U16(tok.span),
+        .KwU32 => .U32(tok.span),
+        .KwU64 => .U64(tok.span),
+        .KwS8 => .S8(tok.span),
+        .KwS16 => .S16(tok.span),
+        .KwS32 => .S32(tok.span),
+        .KwS64 => .S64(tok.span),
+        .KwF32 => .F32(tok.span),
+        .KwF64 => .F64(tok.span),
+        .KwChar => .Char(tok.span),
+        .KwString => .String(tok.span),
+        .KwErrorContext => .ErrorContext(tok.span),
+        .KwList => {
+            let _: Span = p.expect(.Lt)?
+            let inner: AstType = p.parse_type(depth + 1u64)?
+            if p.eat(.Comma) {
+                let num_span: Span = p.expect(.Integer)?
+                let raw_n: str = p.slice(num_span)
+                let parsed: u64 = try { std.num.parse_u64(raw_n)? } catch {
+                    std.Malformed {} => fail wit_error_at(.SyntaxError, "invalid fixed-length list size `${raw_n}`", p.file, p.src, num_span.start, num_span.end),
+                    std.Overflow {} => fail wit_error_at(.SyntaxError, "fixed-length list size `${raw_n}` overflows u32", p.file, p.src, num_span.start, num_span.end),
+                }
+                if parsed > 0xffff_ffffu64 {
+                    fail wit_error_at(.SyntaxError, "fixed-length list size `${raw_n}` exceeds u32::MAX", p.file, p.src, num_span.start, num_span.end)
+                }
+                let _: Span = p.expect(.Gt)?
+                .FixedLengthList { span: tok.span, ty: std.Box.new(move inner), size: parsed.to_u32() }
+            } else {
+                let _: Span = p.expect(.Gt)?
+                .List { span: tok.span, ty: std.Box.new(move inner) }
+            }
+        }
+        .KwMap => {
+            let _: Span = p.expect(.Lt)?
+            let k: AstType = p.parse_type(depth + 1u64)?
+            let _: Span = p.expect(.Comma)?
+            let v: AstType = p.parse_type(depth + 1u64)?
+            let _: Span = p.expect(.Gt)?
+            .Map { span: tok.span, key: std.Box.new(move k), value: std.Box.new(move v) }
+        }
+        .KwOption => {
+            let _: Span = p.expect(.Lt)?
+            let inner: AstType = p.parse_type(depth + 1u64)?
+            let _: Span = p.expect(.Gt)?
+            .Option { span: tok.span, ty: std.Box.new(move inner) }
+        }
+        .KwResult => {
+            let ok_ty: Option<std.Box<AstType>> = .None
+            let err_ty: Option<std.Box<AstType>> = .None
+            if p.eat(.Lt) {
+                if p.eat(.KwUnderscore) {
+                    let _: Span = p.expect(.Comma)?
+                    let e: AstType = p.parse_type(depth + 1u64)?
+                    err_ty = .Some(std.Box.new(move e))
+                } else {
+                    let o: AstType = p.parse_type(depth + 1u64)?
+                    ok_ty = .Some(std.Box.new(move o))
+                    if p.eat(.Comma) {
+                        let e: AstType = p.parse_type(depth + 1u64)?
+                        err_ty = .Some(std.Box.new(move e))
+                    }
+                }
+                let _: Span = p.expect(.Gt)?
+            }
+            .Result { span: tok.span, ok: ok_ty, err: err_ty }
+        }
+        .KwTuple => {
+            let _: Span = p.expect(.Lt)?
+            let types: Vec<AstType> = []
+            loop {
+                let _: AstDocs = p.parse_docs()
+                if p.eat(.Gt) {
+                    break
+                }
+                types.push(p.parse_type(depth + 1u64)?)
+                if !p.eat(.Comma) {
+                    let _: Span = p.expect(.Gt)?
+                    break
+                }
+            }
+            .Tuple { span: tok.span, types }
+        }
+        .KwFuture => {
+            let inner_opt: Option<std.Box<AstType>> = if p.eat(.Lt) {
+                let inner: AstType = p.parse_type(depth + 1u64)?
+                let _: Span = p.expect(.Gt)?
+                .Some(std.Box.new(move inner))
+            } else {
+                .None
+            }
+            .Future { span: tok.span, ty: inner_opt }
+        }
+        .KwStream => {
+            let inner_opt: Option<std.Box<AstType>> = if p.eat(.Lt) {
+                let inner: AstType = p.parse_type(depth + 1u64)?
+                let _: Span = p.expect(.Gt)?
+                .Some(std.Box.new(move inner))
+            } else {
+                .None
+            }
+            .Stream { span: tok.span, ty: inner_opt }
+        }
+        .KwOwn => {
+            let _: Span = p.expect(.Lt)?
+            let res: AstId = p.parse_id()?
+            let _: Span = p.expect(.Gt)?
+            .Own { span: tok.span, resource: res }
+        }
+        .KwBorrow => {
+            let _: Span = p.expect(.Lt)?
+            let res: AstId = p.parse_id()?
+            let _: Span = p.expect(.Gt)?
+            .Borrow { span: tok.span, resource: res }
+        }
+        .Id => {
+            let name: str = p.slice(tok.span)
+            check_valid_id(name, p.file, p.src, tok.span)?
+            .Name(AstId { name, span: tok.span })
+        }
+        .ExplicitId => {
+            let full: str = p.slice(tok.span)
+            let stripped: str = if full.len() > 1u64 { full[1u64..full.len()].clone() } else { "" }
+            check_valid_id(stripped, p.file, p.src, tok.span)?
+            .Name(AstId { name: stripped, span: tok.span })
+        }
+        _ => {
+            let got: str = tok.kind.describe()
+            fail wit_error_at(.SyntaxError, "expected a type, found ${got}", p.file, p.src, tok.span.start, tok.span.end)
+        }
+    }
+}
+
+/// Parse `type name = <type>;`.
+priv fn Parser.parse_type_alias(mut p: Parser, move docs: AstDocs, move attrs: Vec<AstAttribute>) -> AstTypeDef fails { WitError } {
+    let _: Span = p.expect(.KwType)?
+    let name: AstId = p.parse_id()?
+    let _: Span = p.expect(.Equals)?
+    let ty: AstType = p.parse_type(0u64)?
+    let _: Span = p.expect(.Semicolon)?
+    AstTypeDef { docs, attrs, name, ty }
+}
+
+/// Parse `record name { field: T, ... }`.
+priv fn Parser.parse_record(mut p: Parser, move docs: AstDocs, move attrs: Vec<AstAttribute>) -> AstTypeDef fails { WitError } {
+    let _: Span = p.expect(.KwRecord)?
+    let name: AstId = p.parse_id()?
+    let _: Span = p.expect(.LBrace)?
+    let fields: Vec<AstRecordField> = []
+    loop {
+        let fdocs: AstDocs = p.parse_docs()
+        if p.eat(.RBrace) {
+            break
+        }
+        let fname: AstId = p.parse_id()?
+        let _: Span = p.expect(.Colon)?
+        let fty: AstType = p.parse_type(0u64)?
+        fields.push(AstRecordField { docs: fdocs, name: fname, ty: fty })
+        if !p.eat(.Comma) {
+            let _: Span = p.expect(.RBrace)?
+            break
+        }
+    }
+    let span: Span = name.span
+    AstTypeDef { docs, attrs, name, ty: .Record { span, fields } }
+}
+
+/// Parse `variant name { case1, case2(T), ... }`.
+priv fn Parser.parse_variant(mut p: Parser, move docs: AstDocs, move attrs: Vec<AstAttribute>) -> AstTypeDef fails { WitError } {
+    let _: Span = p.expect(.KwVariant)?
+    let name: AstId = p.parse_id()?
+    let _: Span = p.expect(.LBrace)?
+    let cases: Vec<AstVariantCase> = []
+    loop {
+        let cdocs: AstDocs = p.parse_docs()
+        if p.eat(.RBrace) {
+            break
+        }
+        let cname: AstId = p.parse_id()?
+        let cty: Option<AstType> = if p.eat(.LParen) {
+            let inner: AstType = p.parse_type(0u64)?
+            let _: Span = p.expect(.RParen)?
+            .Some(inner)
+        } else {
+            .None
+        }
+        cases.push(AstVariantCase { docs: cdocs, name: cname, ty: cty })
+        if !p.eat(.Comma) {
+            let _: Span = p.expect(.RBrace)?
+            break
+        }
+    }
+    let span: Span = name.span
+    AstTypeDef { docs, attrs, name, ty: .Variant { span, cases } }
+}
+
+/// Parse `enum name { a, b, ... }`.
+priv fn Parser.parse_enum(mut p: Parser, move docs: AstDocs, move attrs: Vec<AstAttribute>) -> AstTypeDef fails { WitError } {
+    let _: Span = p.expect(.KwEnum)?
+    let name: AstId = p.parse_id()?
+    let _: Span = p.expect(.LBrace)?
+    let cases: Vec<AstEnumCase> = []
+    loop {
+        let cdocs: AstDocs = p.parse_docs()
+        if p.eat(.RBrace) {
+            break
+        }
+        let cname: AstId = p.parse_id()?
+        cases.push(AstEnumCase { docs: cdocs, name: cname })
+        if !p.eat(.Comma) {
+            let _: Span = p.expect(.RBrace)?
+            break
+        }
+    }
+    let span: Span = name.span
+    AstTypeDef { docs, attrs, name, ty: .Enum { span, cases } }
+}
+
+/// Parse `flags name { read, write, ... }`.
+priv fn Parser.parse_flags(mut p: Parser, move docs: AstDocs, move attrs: Vec<AstAttribute>) -> AstTypeDef fails { WitError } {
+    let _: Span = p.expect(.KwFlags)?
+    let name: AstId = p.parse_id()?
+    let _: Span = p.expect(.LBrace)?
+    let flags: Vec<AstFlag> = []
+    loop {
+        let fdocs: AstDocs = p.parse_docs()
+        if p.eat(.RBrace) {
+            break
+        }
+        let fname: AstId = p.parse_id()?
+        flags.push(AstFlag { docs: fdocs, name: fname })
+        if !p.eat(.Comma) {
+            let _: Span = p.expect(.RBrace)?
+            break
+        }
+    }
+    let span: Span = name.span
+    AstTypeDef { docs, attrs, name, ty: .Flags { span, flags } }
+}
+
+/// Parse `resource name;` or `resource name { constructor(...); method: ...; static f: ...; }`.
+priv fn Parser.parse_resource(mut p: Parser, move docs: AstDocs, move attrs: Vec<AstAttribute>) -> AstTypeDef fails { WitError } {
+    let _: Span = p.expect(.KwResource)?
+    let name: AstId = p.parse_id()?
+    let funcs: Vec<AstResourceFunc> = []
+    if p.eat(.LBrace) {
+        loop {
+            let fdocs: AstDocs = p.parse_docs()
+            if p.eat(.RBrace) {
+                break
+            }
+            let fattrs: Vec<AstAttribute> = p.parse_attributes()?
+            let tok: Token = p.peek()
+            match tok.kind {
+                .KwConstructor => {
+                    let cspan: Span = p.expect(.KwConstructor)?
+                    let _: Span = p.expect(.LParen)?
+                    let params: Vec<AstParam> = p.parse_params_until_rparen(0u64)?
+                    let results: AstResults = if p.eat(.RArrow) {
+                        .Anon(p.parse_type(0u64)?)
+                    } else {
+                        .Empty
+                    }
+                    let _: Span = p.expect(.Semicolon)?
+                    funcs.push(.Constructor(AstNamedFunc {
+                        docs: fdocs,
+                        attrs: fattrs,
+                        name: AstId { name: "constructor", span: cspan },
+                        func: AstFunc {
+                            span: cspan,
+                            is_async: false,
+                            accessor: .None,
+                            params,
+                            results,
+                        },
+                    }))
+                }
+                .Id | .ExplicitId => {
+                    let mname: AstId = p.parse_id()?
+                    let _: Span = p.expect(.Colon)?
+                    let is_static: bool = p.eat(.KwStatic)
+                    let func: AstFunc = p.parse_func(0u64)?
+                    let _: Span = p.expect(.Semicolon)?
+                    let nf: AstNamedFunc = AstNamedFunc { docs: fdocs, attrs: fattrs, name: mname, func }
+                    if is_static {
+                        funcs.push(.Static(nf))
+                    } else {
+                        funcs.push(.Method(nf))
+                    }
+                }
+                _ => {
+                    let got: str = tok.kind.describe()
+                    fail wit_error_at(.SyntaxError, "expected `constructor` or identifier inside resource, found ${got}", p.file, p.src, tok.span.start, tok.span.end)
+                }
+            }
+        }
+    } else {
+        let _: Span = p.expect(.Semicolon)?
+    }
+    let span: Span = name.span
+    AstTypeDef { docs, attrs, name, ty: .Resource { span, funcs } }
+}
+
+/// Parse `use path.{ a, b as c };`.
+priv fn Parser.parse_use(mut p: Parser, move attrs: Vec<AstAttribute>) -> AstUse fails { WitError } {
+    let span: Span = p.expect(.KwUse)?
+    let from: AstUsePath = p.parse_use_path()?
+    let _: Span = p.expect(.Period)?
+    let _: Span = p.expect(.LBrace)?
+    let names: Vec<AstUseName> = []
+    loop {
+        let _: AstDocs = p.parse_docs()
+        if p.eat(.RBrace) {
+            break
+        }
+        let n: AstId = p.parse_id()?
+        let as_name: Option<AstId> = if p.eat(.KwAs) {
+            .Some(p.parse_id()?)
+        } else {
+            .None
+        }
+        names.push(AstUseName { name: n, as_name })
+        if !p.eat(.Comma) {
+            let _: Span = p.expect(.RBrace)?
+            break
+        }
+    }
+    let _: Span = p.expect(.Semicolon)?
+    AstUse { span, attrs, from, names }
+}
+
+/// Parse the `{ ... }` body of an interface.
+priv fn Parser.parse_interface_items(mut p: Parser) -> Vec<AstInterfaceItem> fails { WitError } {
+    let _: Span = p.expect(.LBrace)?
+    let items: Vec<AstInterfaceItem> = []
+    loop {
+        let docs: AstDocs = p.parse_docs()
+        if p.eat(.RBrace) {
+            break items
+        }
+        let attrs: Vec<AstAttribute> = p.parse_attributes()?
+        let tok: Token = p.peek()
+        match tok.kind {
+            .KwType => items.push(.TypeDef(p.parse_type_alias(move docs, move attrs)?)),
+            .KwRecord => items.push(.TypeDef(p.parse_record(move docs, move attrs)?)),
+            .KwVariant => items.push(.TypeDef(p.parse_variant(move docs, move attrs)?)),
+            .KwEnum => items.push(.TypeDef(p.parse_enum(move docs, move attrs)?)),
+            .KwFlags => items.push(.TypeDef(p.parse_flags(move docs, move attrs)?)),
+            .KwResource => items.push(.TypeDef(p.parse_resource(move docs, move attrs)?)),
+            .KwUse => items.push(.Use(p.parse_use(move attrs)?)),
+            .Id | .ExplicitId => {
+                let fname: AstId = p.parse_id()?
+                let _: Span = p.expect(.Colon)?
+                let func: AstFunc = p.parse_func(0u64)?
+                let _: Span = p.expect(.Semicolon)?
+                items.push(.Func(AstNamedFunc { docs, attrs, name: fname, func }))
+            }
+            _ => {
+                let got: str = tok.kind.describe()
+                fail wit_error_at(.SyntaxError, "expected `type`, `record`, `variant`, `enum`, `flags`, `resource`, `use`, or function, found ${got}", p.file, p.src, tok.span.start, tok.span.end)
+            }
+        }
+    }
+}
+
+/// Parse `interface name { ... }`.
+priv fn Parser.parse_interface(mut p: Parser, move docs: AstDocs, move attrs: Vec<AstAttribute>) -> AstInterface fails { WitError } {
+    reject_external_id(p, attrs.view_of(), "interface declarations")?
+    let _: Span = p.expect(.KwInterface)?
+    let name: AstId = p.parse_id()?
+    let items: Vec<AstInterfaceItem> = p.parse_interface_items()?
+    AstInterface { docs, attrs, name, items }
+}
+
+/// Parse the target of `import` or `export` inside a world.
+priv fn Parser.parse_extern_kind(mut p: Parser) -> AstExternKind fails { WitError } {
+    let start_pos: u64 = p.pos
+    let id: AstId = p.parse_id()?
+    if p.eat(.Colon) {
+        let after_colon: u64 = p.pos
+        let next_tok: Token = p.peek()
+        // Case 1: `foo: [async] func(...)` or `foo: get(...)` / `foo: set(...)`
+        let is_accessor: bool = p.eat_accessor().is_some()
+        p.pos = after_colon
+        if next_tok.kind == .KwFunc || next_tok.kind == .KwAsync || is_accessor {
+            let func: AstFunc = p.parse_func(0u64)?
+            let _: Span = p.expect(.Semicolon)?
+            return .Func { name: id, func }
+        }
+        // Case 2: `foo: interface { ... }`
+        if p.eat(.KwInterface) {
+            let items: Vec<AstInterfaceItem> = p.parse_interface_items()?
+            return .Interface { name: id, items }
+        }
+        // Case 3: distinguish `label: use-path;` from `namespace:pkg/iface[@ver];`
+        let is_qualified: bool = try {
+            let _: AstId = p.parse_id()?
+            p.peek().kind == .Slash
+        } catch {
+            WitError { .. } => false,
+        }
+        if !is_qualified {
+            p.pos = after_colon
+            let path: AstUsePath = p.parse_use_path()?
+            let _: Span = p.expect(.Semicolon)?
+            return .NamedPath { name: id, path }
+        }
+    }
+    // Case 4: `import foo;` or `import ns:pkg/iface[@ver];`
+    p.pos = start_pos
+    let path: AstUsePath = p.parse_use_path()?
+    let _: Span = p.expect(.Semicolon)?
+    .Path { path }
+}
+
+/// Parse `include world-ref;` or `include world-ref with { a as b, ... }`.
+priv fn Parser.parse_include(mut p: Parser, move attrs: Vec<AstAttribute>) -> AstInclude fails { WitError } {
+    reject_external_id(p, attrs.view_of(), "include statements")?
+    let span: Span = p.expect(.KwInclude)?
+    let from: AstUsePath = p.parse_use_path()?
+    let names: Vec<AstIncludeName> = []
+    if p.eat(.KwWith) {
+        let _: Span = p.expect(.LBrace)?
+        loop {
+            let _: AstDocs = p.parse_docs()
+            if p.eat(.RBrace) {
+                break
+            }
+            let old_name: AstId = p.parse_id()?
+            let _: Span = p.expect(.KwAs)?
+            let new_name: AstId = p.parse_id()?
+            names.push(AstIncludeName { name: old_name, as_name: new_name })
+            if !p.eat(.Comma) {
+                let _: Span = p.expect(.RBrace)?
+                break
+            }
+        }
+    } else {
+        let _: Span = p.expect(.Semicolon)?
+    }
+    AstInclude { span, attrs, from, names }
+}
+
+/// Parse `world name { ... }`.
+priv fn Parser.parse_world(mut p: Parser, move docs: AstDocs, move attrs: Vec<AstAttribute>) -> AstWorld fails { WitError } {
+    reject_external_id(p, attrs.view_of(), "world declarations")?
+    let _: Span = p.expect(.KwWorld)?
+    let name: AstId = p.parse_id()?
+    let _: Span = p.expect(.LBrace)?
+    let items: Vec<AstWorldItem> = []
+    loop {
+        let idocs: AstDocs = p.parse_docs()
+        if p.eat(.RBrace) {
+            break
+        }
+        let iattrs: Vec<AstAttribute> = p.parse_attributes()?
+        let tok: Token = p.peek()
+        match tok.kind {
+            .KwImport => {
+                let _: Span = p.expect(.KwImport)?
+                let kind: AstExternKind = p.parse_extern_kind()?
+                items.push(.Import { docs: idocs, attrs: iattrs, kind })
+            }
+            .KwExport => {
+                let _: Span = p.expect(.KwExport)?
+                let kind: AstExternKind = p.parse_extern_kind()?
+                items.push(.Export { docs: idocs, attrs: iattrs, kind })
+            }
+            .KwUse => items.push(.Use(p.parse_use(move iattrs)?)),
+            .KwInclude => items.push(.Include(p.parse_include(move iattrs)?)),
+            .KwType => items.push(.TypeDef(p.parse_type_alias(move idocs, move iattrs)?)),
+            .KwRecord => items.push(.TypeDef(p.parse_record(move idocs, move iattrs)?)),
+            .KwVariant => items.push(.TypeDef(p.parse_variant(move idocs, move iattrs)?)),
+            .KwEnum => items.push(.TypeDef(p.parse_enum(move idocs, move iattrs)?)),
+            .KwFlags => items.push(.TypeDef(p.parse_flags(move idocs, move iattrs)?)),
+            .KwResource => items.push(.TypeDef(p.parse_resource(move idocs, move iattrs)?)),
+            _ => {
+                let got: str = tok.kind.describe()
+                fail wit_error_at(.SyntaxError, "expected `import`, `export`, `include`, `use`, or type definition inside world, found ${got}", p.file, p.src, tok.span.start, tok.span.end)
+            }
+        }
+    }
+    AstWorld { docs, attrs, name, items }
+}
+
+/// Parse top-level `use path [as alias];`.
+priv fn Parser.parse_top_use(mut p: Parser, move attrs: Vec<AstAttribute>) -> AstTopUse fails { WitError } {
+    let span: Span = p.expect(.KwUse)?
+    let item: AstUsePath = p.parse_use_path()?
+    let as_name: Option<AstId> = if p.eat(.KwAs) {
+        .Some(p.parse_id()?)
+    } else {
+        .None
+    }
+    let _: Span = p.expect(.Semicolon)?
+    AstTopUse { span, attrs, item, as_name }
+}
+
+/// Parse nested `package ns:name[@ver] { ... }` with `MAX_DEPTH = 64` guard.
+priv fn Parser.parse_nested_package(mut p: Parser, move docs: AstDocs, move attrs: Vec<AstAttribute>, depth: u64) -> AstDocument fails { WitError } {
+    let span: Span = p.expect(.KwPackage)?
+    if !attrs.is_empty() {
+        fail wit_error_at(.ValidationError, "cannot place attributes on nested packages", p.file, p.src, span.start, span.end)
+    }
+    if depth >= MAX_DEPTH {
+        fail wit_error_at(.DepthLimitExceeded, "package nesting depth exceeds limit (64)", p.file, p.src, span.start, span.end)
+    }
+    let pkg_id: AstPackageName = p.parse_package_name(move docs)?
+    let _: Span = p.expect(.LBrace)?
+    let items: Vec<AstTopItem> = p.parse_decl_list(.Some(.RBrace), depth + 1u64)?
+    AstDocument {
+        file: p.file.clone(),
+        package_id: .Some(pkg_id),
+        items,
+    }
+}
+
+/// Parse a list of top-level declarations until `end_tok` (or `Eof` when `.None`).
+priv fn Parser.parse_decl_list(mut p: Parser, end_tok: Option<TokenKind>, depth: u64) -> Vec<AstTopItem> fails { WitError } {
+    let items: Vec<AstTopItem> = []
+    loop {
+        let docs: AstDocs = p.parse_docs()
+        match end_tok {
+            .Some(end_k) => {
+                if p.eat(end_k) {
+                    break items
+                }
+            }
+            .None => {
+                if p.peek().kind == .Eof {
+                    break items
+                }
+            }
+        }
+        let attrs: Vec<AstAttribute> = p.parse_attributes()?
+        let tok: Token = p.peek()
+        match tok.kind {
+            .KwInterface => items.push(.Interface(p.parse_interface(move docs, move attrs)?)),
+            .KwWorld => items.push(.World(p.parse_world(move docs, move attrs)?)),
+            .KwUse => items.push(.Use(p.parse_top_use(move attrs)?)),
+            .KwPackage => items.push(.Package(p.parse_nested_package(move docs, move attrs, depth)?)),
+            _ => {
+                let got: str = tok.kind.describe()
+                fail wit_error_at(.SyntaxError, "expected `interface`, `world`, `use`, or `package`, found ${got}", p.file, p.src, tok.span.start, tok.span.end)
+            }
+        }
+    }
+}
+
+/// Parse a complete WIT source text (with virtual filename `file`) into an `AstDocument`.
+pub fn parse_ast_named(file: str, src: str) -> AstDocument fails { WitError } {
+    let tokens: Vec<Token> = tokenize_named(file, src)?
+    let p: Parser = Parser.new(file, src, move tokens)
+
+    // Check for optional `package ns:name[@ver];` header (distinguished from `package ns:name { ... }`).
+    let saved_pos: u64 = p.pos
+    let header_docs: AstDocs = p.parse_docs()
+    let package_id: Option<AstPackageName> = if p.eat(.KwPackage) {
+        let name: AstPackageName = p.parse_package_name(move header_docs)?
+        if p.eat(.Semicolon) {
+            .Some(name)
+        } else {
+            // It's a nested package block `package ns:name { ... }`: rewind so `parse_decl_list` handles it.
+            p.pos = saved_pos
+            .None
+        }
+    } else {
+        p.pos = saved_pos
+        .None
+    }
+
+    let items: Vec<AstTopItem> = p.parse_decl_list(.None, 0u64)?
+    AstDocument { file: file.clone(), package_id, items }
+}
+
+/// Parse a standalone WIT source string into an `AstDocument`.
+pub fn parse_ast(src: str) -> AstDocument fails { WitError } {
+    parse_ast_named("", src)?
+}

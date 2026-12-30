@@ -1,0 +1,180 @@
+/// Error types, source spans, line/column diagnostics, and deterministic map key helpers
+/// for the pure Blood WIT parser and resolver.
+namespace wit_parser
+
+/// Maximum permitted nesting depth for types, packages, block comments, and resolved type graphs.
+pub const MAX_DEPTH: u64 = 64u64
+
+/// Sentinel byte offset representing an unknown source span.
+pub const UNKNOWN_OFFSET: u64 = 0xffff_ffff_ffff_ffffu64
+
+/// A half-open byte range `[start, end)` within a WIT source text.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Create a span covering `[start, end)`.
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start, end }
+}
+
+/// Create a sentinel span representing an unknown source location.
+pub fn Span.unknown() -> Span {
+    Span { start: UNKNOWN_OFFSET, end: UNKNOWN_OFFSET }
+}
+
+/// Return true if this span refers to a known source byte range.
+pub fn Span.is_known(s: Span) -> bool {
+    s.start != UNKNOWN_OFFSET && s.end != UNKNOWN_OFFSET
+}
+
+/// Return a span covering both `a` and `b` if both are known.
+pub fn Span.merge(a: Span, b: Span) -> Span {
+    if !a.is_known() { return b }
+    if !b.is_known() { return a }
+    let lo: u64 = if a.start < b.start { a.start } else { b.start }
+    let hi: u64 = if a.end > b.end { a.end } else { b.end }
+    Span { start: lo, end: hi }
+}
+
+/// Category of failure emitted by the WIT lexer, parser, resolver, or Canonical ABI engine.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    /// Invalid character, forbidden Unicode bidi/control/deprecated codepoint, invalid kebab-case identifier,
+    /// malformed string literal/escape, or unterminated block comment.
+    LexError,
+    /// Unexpected token, unexpected EOF, invalid SemVer literal, or malformed syntax construct.
+    SyntaxError,
+    /// Nesting depth exceeded `MAX_DEPTH` (64) in block comments, types, packages, or resolved type chains.
+    DepthLimitExceeded,
+    /// Reference to an undefined type, interface, world, package, or imported item.
+    ItemNotFound,
+    /// Duplicate definition or strong-uniqueness kebab-case collision in a scope.
+    DuplicateName,
+    /// Cyclic dependency among types, interfaces, worlds, or packages.
+    CycleError,
+    /// Semantic rule violation (empty aggregate, >32 flags, invalid map key, borrow in return, invalid resource handle, etc.).
+    ValidationError,
+    /// Arithmetic overflow computing Canonical ABI layout size (e.g. fixed-length list overflow).
+    AbiOverflow,
+}
+
+/// Structured WIT diagnostic with 1-based `line`/`col` and byte range `[byte_start, byte_end)`.
+@derive(Eq, Show)
+pub struct WitError {
+    pub kind: ErrorKind,
+    pub message: str,
+    pub line: u64,
+    pub col: u64,
+    pub byte_start: u64,
+    pub byte_end: u64,
+    pub file: str,
+}
+
+/// Compute 1-based `(line, col)` for `byte_offset` in `src` (counting `\n` line breaks).
+pub fn compute_line_col(src: str, byte_offset: u64) -> (u64, u64) {
+    let n: u64 = src.len()
+    let lim: u64 = if byte_offset < n { byte_offset } else { n }
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    let i: u64 = 0u64
+    while i < lim {
+        let b: u8 = src.byte(i)
+        if b == 10u8 {
+            line += 1u64
+            col = 1u64
+        } else if b != 13u8 {
+            // Advance column on UTF-8 lead/ASCII bytes (not continuation bytes 0x80..0xBF).
+            if (b & 0xc0u8) != 0x80u8 {
+                col += 1u64
+            }
+        }
+        i += 1u64
+    }
+    (line, col)
+}
+
+/// Construct a `WitError` located at `[byte_start, byte_end)` within `(file, src)`.
+pub fn wit_error_at(kind: ErrorKind, message: str, file: str, src: str, byte_start: u64, byte_end: u64) -> WitError {
+    let (line, col): (u64, u64) = compute_line_col(src, byte_start)
+    WitError {
+        kind,
+        message: message.clone(),
+        line,
+        col,
+        byte_start,
+        byte_end,
+        file: file.clone(),
+    }
+}
+
+/// Construct a `WitError` from an explicit `Span` without source text context.
+pub fn wit_error_span(kind: ErrorKind, message: str, file: str, span: Span) -> WitError {
+    let bs: u64 = if span.is_known() { span.start } else { 0u64 }
+    let be: u64 = if span.is_known() { span.end } else { 0u64 }
+    WitError {
+        kind,
+        message: message.clone(),
+        line: 0u64,
+        col: 0u64,
+        byte_start: bs,
+        byte_end: be,
+        file: file.clone(),
+    }
+}
+
+/// Construct a `WitError` without source span information.
+pub fn wit_error_simple(kind: ErrorKind, message: str) -> WitError {
+    WitError {
+        kind,
+        message: message.clone(),
+        line: 0u64,
+        col: 0u64,
+        byte_start: 0u64,
+        byte_end: 0u64,
+        file: "",
+    }
+}
+
+/// Render a human-readable diagnostic string for a `WitError`.
+pub fn WitError.format(e: WitError) -> str {
+    let kind_str: str = match e.kind {
+        .LexError => "lex error",
+        .SyntaxError => "syntax error",
+        .DepthLimitExceeded => "depth limit exceeded",
+        .ItemNotFound => "item not found",
+        .DuplicateName => "duplicate name",
+        .CycleError => "cycle error",
+        .ValidationError => "validation error",
+        .AbiOverflow => "abi overflow",
+    }
+    if !e.file.is_empty() && e.line > 0u64 {
+        "${e.file}:${e.line}:${e.col}: ${kind_str}: ${e.message}"
+    } else if e.line > 0u64 {
+        "${e.line}:${e.col}: ${kind_str}: ${e.message}"
+    } else if !e.file.is_empty() {
+        "${e.file}: ${kind_str}: ${e.message}"
+    } else {
+        "${kind_str}: ${e.message}"
+    }
+}
+
+/// Deterministic 128-bit SipHash key for `std.SecureMap` in pure (`caps: []`) code.
+pub fn wit_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x57u8, 0x49u8, 0x54u8, 0x2du8, 0x50u8, 0x41u8, 0x52u8, 0x53u8,
+        0x45u8, 0x52u8, 0x2du8, 0x42u8, 0x4cu8, 0x4fu8, 0x4fu8, 0x44u8,
+    ])
+}
+
+/// Create a new empty `std.SecureMap<str, V>` with the package's deterministic SipHash key (`caps: []`).
+pub fn new_str_map<V>() -> std.SecureMap<str, V> {
+    std.SecureMap.with_key<str, V>(wit_sip_key())
+}
+
+/// Create a new empty `std.SecureMap<u64, V>` with the package's deterministic SipHash key (`caps: []`).
+pub fn new_u64_map<V>() -> std.SecureMap<u64, V> {
+    std.SecureMap.with_key<u64, V>(wit_sip_key())
+}

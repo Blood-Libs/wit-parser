@@ -1,0 +1,257 @@
+/// Strict Semantic Versioning 2.0.0 (`major.minor.patch[-pre][+build]`) parser, formatter,
+/// comparator, and Component Model compatibility-track helper for WIT packages and gates.
+namespace wit_parser
+
+/// A parsed Semantic Version 2.0.0 (`MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]`).
+@derive(Eq, Show)
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    /// Pre-release segment without leading `-`, or `""` when absent.
+    pub pre: str,
+    /// Build metadata without leading `+`, or `""` when absent.
+    pub build: str,
+}
+
+/// Parse a decimal non-negative integer component without leading zeros (unless `"0"`).
+priv fn parse_semver_num(s: str, start: u64, end: u64, file: str, full: str, err_start: u64, err_end: u64) -> u64 fails { WitError } {
+    if start >= end {
+        fail wit_error_at(.SyntaxError, "empty numeric component in semver", file, full, err_start, err_end)
+    }
+    let len: u64 = end - start
+    if len > 1u64 && s.byte(start) == '0' {
+        fail wit_error_at(.SyntaxError, "leading zero in semver numeric component", file, full, err_start, err_end)
+    }
+    let val: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' {
+            fail wit_error_at(.SyntaxError, "invalid digit in semver numeric component", file, full, err_start, err_end)
+        }
+        let d: u64 = (b - '0').to_u64()
+        let next: u64 = try { val.checked_mul(10u64)?.checked_add(d)? } catch {
+            std.Overflow {} => fail wit_error_at(.SyntaxError, "semver numeric component overflows u64", file, full, err_start, err_end),
+        }
+        val = next
+        i += 1u64
+    }
+    val
+}
+
+/// Validate a dot-separated SemVer pre-release (`is_pre = true`) or build metadata (`is_pre = false`) section.
+priv fn validate_semver_ident_list(s: str, start: u64, end: u64, is_pre: bool, file: str, full: str, err_start: u64, err_end: u64) fails { WitError } {
+    if start >= end {
+        fail wit_error_at(.SyntaxError, "empty semver pre-release or build metadata", file, full, err_start, err_end)
+    }
+    let seg_start: u64 = start
+    let i: u64 = start
+    while i <= end {
+        let at_dot: bool = i == end || s.byte(i) == '.'
+        if at_dot {
+            if i == seg_start {
+                fail wit_error_at(.SyntaxError, "empty identifier in semver pre-release or build metadata", file, full, err_start, err_end)
+            }
+            let all_digits: bool = true
+            let j: u64 = seg_start
+            while j < i {
+                let b: u8 = s.byte(j)
+                let is_dig: bool = b >= '0' && b <= '9'
+                let is_alpha: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+                if !is_dig && !is_alpha && b != '-' {
+                    fail wit_error_at(.SyntaxError, "invalid character in semver pre-release or build metadata", file, full, err_start, err_end)
+                }
+                if !is_dig {
+                    all_digits = false
+                }
+                j += 1u64
+            }
+            // SemVer 2.0.0 §9: numeric pre-release identifiers MUST NOT include leading zeroes.
+            if is_pre && all_digits && (i - seg_start) > 1u64 && s.byte(seg_start) == '0' {
+                fail wit_error_at(.SyntaxError, "leading zero in numeric semver pre-release identifier", file, full, err_start, err_end)
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Parse a SemVer 2.0.0 string located at `[err_start, err_end)` inside `(file, full)`.
+pub fn SemVer.parse_at(s: str, file: str, full: str, err_start: u64, err_end: u64) -> SemVer fails { WitError } {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        fail wit_error_at(.SyntaxError, "empty semver string", file, full, err_start, err_end)
+    }
+
+    // Locate optional `+build` first.
+    let plus_pos: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == '+' {
+            plus_pos = i
+            break
+        }
+        i += 1u64
+    }
+
+    // Locate optional `-pre` before `+build`.
+    let minus_pos: u64 = plus_pos
+    let j: u64 = 0u64
+    while j < plus_pos {
+        if s.byte(j) == '-' {
+            minus_pos = j
+            break
+        }
+        j += 1u64
+    }
+
+    // Core version `major.minor.patch` sits in `0..minus_pos`.
+    let dot1: u64 = minus_pos
+    let dot2: u64 = minus_pos
+    let k: u64 = 0u64
+    while k < minus_pos {
+        if s.byte(k) == '.' {
+            if dot1 == minus_pos {
+                dot1 = k
+            } else if dot2 == minus_pos {
+                dot2 = k
+            } else {
+                fail wit_error_at(.SyntaxError, "too many dots in semver core version", file, full, err_start, err_end)
+            }
+        }
+        k += 1u64
+    }
+    if dot1 == minus_pos || dot2 == minus_pos {
+        fail wit_error_at(.SyntaxError, "semver must have major.minor.patch", file, full, err_start, err_end)
+    }
+
+    let major: u64 = parse_semver_num(s, 0u64, dot1, file, full, err_start, err_end)?
+    let minor: u64 = parse_semver_num(s, dot1 + 1u64, dot2, file, full, err_start, err_end)?
+    let patch: u64 = parse_semver_num(s, dot2 + 1u64, minus_pos, file, full, err_start, err_end)?
+
+    let pre: str = if minus_pos < plus_pos {
+        validate_semver_ident_list(s, minus_pos + 1u64, plus_pos, true, file, full, err_start, err_end)?
+        s[(minus_pos + 1u64)..plus_pos].clone()
+    } else {
+        ""
+    }
+
+    let build: str = if plus_pos < n {
+        validate_semver_ident_list(s, plus_pos + 1u64, n, false, file, full, err_start, err_end)?
+        s[(plus_pos + 1u64)..n].clone()
+    } else {
+        ""
+    }
+
+    SemVer { major, minor, patch, pre, build }
+}
+
+/// Parse a standalone SemVer 2.0.0 string.
+pub fn SemVer.parse(s: str) -> SemVer fails { WitError } {
+    SemVer.parse_at(s, "", s, 0u64, s.len())?
+}
+
+/// Format a `SemVer` as canonical `major.minor.patch[-pre][+build]`.
+pub fn SemVer.format(v: SemVer) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    out.push_u64(v.major)
+    out.push_byte('.')
+    out.push_u64(v.minor)
+    out.push_byte('.')
+    out.push_u64(v.patch)
+    if !v.pre.is_empty() {
+        out.push_byte('-')
+        out.push_str(v.pre)
+    }
+    if !v.build.is_empty() {
+        out.push_byte('+')
+        out.push_str(v.build)
+    }
+    out.to_str() ?? "0.0.0"
+}
+
+/// Check if an ASCII slice is composed solely of decimal digits.
+priv fn is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Compare two ASCII strings lexicographically by byte value.
+priv fn cmp_ascii_lex(a: str, b: str) -> Ordering {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let lim: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    while i < lim {
+        let ba: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+        i += 1u64
+    }
+    if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+}
+
+/// Compare two SemVer versions per SemVer 2.0.0 §11 precedence rules (ignoring build metadata).
+pub fn SemVer.compare(a: SemVer, b: SemVer) -> Ordering {
+    if a.major < b.major { return .Less }
+    if a.major > b.major { return .Greater }
+    if a.minor < b.minor { return .Less }
+    if a.minor > b.minor { return .Greater }
+    if a.patch < b.patch { return .Less }
+    if a.patch > b.patch { return .Greater }
+
+    let a_empty: bool = a.pre.is_empty()
+    let b_empty: bool = b.pre.is_empty()
+    if a_empty && b_empty { return .Equal }
+    if a_empty { return .Greater }
+    if b_empty { return .Less }
+
+    let pa: Vec<str> = a.pre.split(".")
+    let pb: Vec<str> = b.pre.split(".")
+    let lim: u64 = if pa.len() < pb.len() { pa.len() } else { pb.len() }
+    let i: u64 = 0u64
+    while i < lim {
+        let sa: view str = pa[i]
+        let sb: view str = pb[i]
+        let da: bool = is_all_ascii_digits(sa)
+        let db: bool = is_all_ascii_digits(sb)
+        if da && db {
+            let va: u64 = std.num.parse_u64(sa) ?? 0u64
+            let vb: u64 = std.num.parse_u64(sb) ?? 0u64
+            if va < vb { return .Less }
+            if va > vb { return .Greater }
+        } else if da {
+            // Numeric identifiers always have lower precedence than non-numeric.
+            return .Less
+        } else if db {
+            return .Greater
+        } else {
+            let c: Ordering = cmp_ascii_lex(sa, sb)
+            if c != .Equal { return c }
+        }
+        i += 1u64
+    }
+    if pa.len() < pb.len() { .Less } else if pa.len() > pb.len() { .Greater } else { .Equal }
+}
+
+/// Compute the Component Model semver compatibility track (matching `PackageName::version_compat_track`).
+pub fn SemVer.compat_track(v: SemVer) -> SemVer {
+    if !v.pre.is_empty() {
+        SemVer { major: v.major, minor: v.minor, patch: v.patch, pre: v.pre.clone(), build: "" }
+    } else if v.major != 0u64 {
+        SemVer { major: v.major, minor: 0u64, patch: 0u64, pre: "", build: "" }
+    } else if v.minor != 0u64 {
+        SemVer { major: 0u64, minor: v.minor, patch: 0u64, pre: "", build: "" }
+    } else {
+        SemVer { major: 0u64, minor: 0u64, patch: v.patch, pre: "", build: "" }
+    }
+}

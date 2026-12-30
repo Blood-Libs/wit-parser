@@ -1,0 +1,3031 @@
+/// Multi-document, multi-package WIT resolver and semantic validator.
+/// Implements:
+/// - Topological sorting of types, interfaces, worlds, and packages with cycle detection
+/// - Cross-interface and cross-package `use` resolution (`ns:pkg/iface@ver`)
+/// - World `include` expansion with `with { old as new }` renaming and shadowing checks
+/// - Resource handle validation, implicit `own<R>` wrapping, and return-borrow rejection
+/// - Strong kebab-case uniqueness, accessor (`get`/`set`) validation, `<= 32` flags, non-empty
+///   aggregates, valid map keys, `@since`/`@unstable`/`@deprecated` feature gating, and `MAX_DEPTH = 64`.
+namespace wit_parser
+
+// ---------------------------------------------------------------------------
+// 1. Topological Sort (Kahn's Algorithm with Source-Order Tie-Breaking)
+// ---------------------------------------------------------------------------
+
+/// Edge list entry for topological sorting.
+priv struct TopoEdge {
+    priv target: str,
+    priv span: Span,
+}
+
+/// Topologically sort `nodes` given outbound dependency `edges[i]` (node `i` depends on `edges[i]`).
+/// Returns node indices in dependency-first order (preserving declaration order on ties).
+/// Fails with `ItemNotFound` if an edge targets an unknown node, or `CycleError` if a cycle exists.
+priv fn toposort_nodes(
+    kind: str,
+    nodes: [str],
+    edges: [Vec<TopoEdge>],
+    sm: SourceMap,
+    hint_old_floats: bool,
+) -> Vec<u64> fails { WitError } {
+    let n: u64 = nodes.len()
+    let name_to_idx: std.SecureMap<str, u64> = new_str_map<u64>()
+    let i: u64 = 0u64
+    while i < n {
+        name_to_idx.insert(nodes[i].clone(), i)
+        i += 1u64
+    }
+
+    let outbound: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let rev_deps: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+    let r: u64 = 0u64
+    while r < n {
+        rev_deps.push([])
+        r += 1u64
+    }
+
+    let u: u64 = 0u64
+    while u < n {
+        let elist: view Vec<TopoEdge> = edges[u]
+        outbound[u] = elist.len()
+        for e in elist {
+            let .Some(target_idx) = name_to_idx.get_cloned_str(e.target) else {
+                let extra: str = if hint_old_floats && e.target == "float32" {
+                    " (note: `float32` was renamed to `f32`)"
+                } else if hint_old_floats && e.target == "float64" {
+                    " (note: `float64` was renamed to `f64`)"
+                } else {
+                    ""
+                }
+                fail sm.error_at(.ItemNotFound, "${kind} `${e.target}` does not exist${extra}", e.span)
+            }
+            rev_deps[target_idx].push(u)
+        }
+        u += 1u64
+    }
+
+    // Min-index ready queue (source-order tie-breaking via binary min-heap).
+    let heap: Vec<u64> = []
+    let k: u64 = 0u64
+    while k < n {
+        if outbound[k] == 0u64 {
+            heap_push_min(mut heap, k)
+        }
+        k += 1u64
+    }
+
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    while !heap.is_empty() {
+        let cur: u64 = heap_pop_min(mut heap)
+        order.push(cur)
+        for dep_of_cur in rev_deps[cur] {
+            outbound[dep_of_cur] -= 1u64
+            if outbound[dep_of_cur] == 0u64 {
+                heap_push_min(mut heap, dep_of_cur)
+            }
+        }
+    }
+
+    if order.len() == n {
+        return order
+    }
+
+    // Cycle detected: report first unresolved dependency edge.
+    let c: u64 = 0u64
+    while c < n {
+        if outbound[c] > 0u64 {
+            for e in edges[c] {
+                let .Some(j) = name_to_idx.get_cloned_str(e.target) else { continue }
+                if outbound[j] > 0u64 {
+                    fail sm.error_at(.CycleError, "${kind} `${e.target}` depends on itself", e.span)
+                }
+            }
+        }
+        c += 1u64
+    }
+    fail sm.error_at(.CycleError, "cyclic dependency detected in ${kind}", Span.unknown())
+}
+
+priv fn heap_push_min(mut h: Vec<u64>, val: u64) {
+    h.push(val)
+    let i: u64 = h.len() - 1u64
+    while i > 0u64 {
+        let parent: u64 = (i - 1u64) / 2u64
+        if h[i] < h[parent] {
+            let tmp: u64 = h[parent]
+            h[parent] = h[i]
+            h[i] = tmp
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop_min(mut h: Vec<u64>) -> u64 {
+    let top: u64 = h[0u64]
+    let last_idx: u64 = h.len() - 1u64
+    let last: u64 = h[last_idx]
+    h.truncate(last_idx)
+    if !h.is_empty() {
+        h[0u64] = last
+        let n: u64 = h.len()
+        let i: u64 = 0u64
+        loop {
+            let left: u64 = (i * 2u64) + 1u64
+            let right: u64 = left + 1u64
+            let smallest: u64 = i
+            if left < n && h[left] < h[smallest] {
+                smallest = left
+            }
+            if right < n && h[right] < h[smallest] {
+                smallest = right
+            }
+            if smallest != i {
+                let tmp: u64 = h[i]
+                h[i] = h[smallest]
+                h[smallest] = tmp
+                i = smallest
+            } else {
+                break
+            }
+        }
+    }
+    top
+}
+
+// ---------------------------------------------------------------------------
+// 2. Strong Uniqueness (`NameScope`) and Accessor Helpers
+// ---------------------------------------------------------------------------
+
+/// Classification of a component-level mangled name for strong-uniqueness checking.
+@derive(Copy, Eq, Show)
+priv enum ScopeBucket {
+    Plain,
+    Getter,
+    Setter,
+}
+
+/// Scope tracking strong kebab-case uniqueness and getter/setter pairing within an interface or world.
+priv struct NameScope {
+    priv plain: std.SecureMap<str, str>,
+    priv getters: std.SecureMap<str, str>,
+    priv setters: std.SecureMap<str, str>,
+    priv raw: std.SecureMap<str, bool>,
+    priv setter_records: Vec<(str, Span)>,
+}
+
+priv fn NameScope.new() -> NameScope {
+    NameScope {
+        plain: new_str_map<str>(),
+        getters: new_str_map<str>(),
+        setters: new_str_map<str>(),
+        raw: new_str_map<bool>(),
+        setter_records: [],
+    }
+}
+
+/// Extract `(bucket, canonical_base_key)` from a possibly mangled WIT component name
+/// (`foo`, `[get]foo`, `[set]foo`, `[constructor]r`, `[method]r.f`, `[method][get]r.f`, `[static][set]r.f`).
+priv fn classify_component_name(name: str) -> (ScopeBucket, str) {
+    if name.starts_with("[method][get]") {
+        let rest: str = kebab_canonical_dot(name[13u64..name.len()].clone())
+        (.Getter, "[method]${rest}")
+    } else if name.starts_with("[method][set]") {
+        let rest: str = kebab_canonical_dot(name[13u64..name.len()].clone())
+        (.Setter, "[method]${rest}")
+    } else if name.starts_with("[static][get]") {
+        let rest: str = kebab_canonical_dot(name[13u64..name.len()].clone())
+        (.Getter, "[static]${rest}")
+    } else if name.starts_with("[static][set]") {
+        let rest: str = kebab_canonical_dot(name[13u64..name.len()].clone())
+        (.Setter, "[static]${rest}")
+    } else if name.starts_with("[get]") {
+        let rest: str = name[5u64..name.len()].clone()
+        (.Getter, kebab_canonical(rest))
+    } else if name.starts_with("[set]") {
+        let rest: str = name[5u64..name.len()].clone()
+        (.Setter, kebab_canonical(rest))
+    } else if name.starts_with("[method]") {
+        let rest: str = kebab_canonical_dot(name[8u64..name.len()].clone())
+        (.Plain, "[method]${rest}")
+    } else if name.starts_with("[static]") {
+        let rest: str = kebab_canonical_dot(name[8u64..name.len()].clone())
+        (.Plain, "[static]${rest}")
+    } else if name.starts_with("[constructor]") {
+        let rest: str = kebab_canonical(name[13u64..name.len()].clone())
+        (.Plain, "[constructor]${rest}")
+    } else {
+        (.Plain, kebab_canonical(name))
+    }
+}
+
+/// Canonicalize `res.member` (lowercasing both sides).
+priv fn kebab_canonical_dot(s: str) -> str {
+    kebab_canonical(s)
+}
+
+/// Define `name` in `scope`, failing with `DuplicateName` on exact or case-folded collision.
+priv fn NameScope.define(mut scope: NameScope, name: str, span: Span, sm: SourceMap) fails { WitError } {
+    let (bucket, base): (ScopeBucket, str) = classify_component_name(name)
+    match bucket {
+        .Plain => {
+            if scope.plain.get_cloned_str(base) is .Some(prev) {
+                fail sm.error_at(.DuplicateName, duplicate_msg("name", name, prev), span)
+            }
+            if scope.getters.get_cloned_str(base) is .Some(prev) {
+                fail sm.error_at(.DuplicateName, duplicate_msg("name", name, prev), span)
+            }
+            if scope.setters.get_cloned_str(base) is .Some(prev) {
+                fail sm.error_at(.DuplicateName, duplicate_msg("name", name, prev), span)
+            }
+            scope.plain.insert(move base, name.clone())
+        }
+        .Getter => {
+            if scope.plain.get_cloned_str(base) is .Some(prev) {
+                fail sm.error_at(.DuplicateName, duplicate_msg("name", name, prev), span)
+            }
+            if scope.getters.get_cloned_str(base) is .Some(prev) {
+                fail sm.error_at(.DuplicateName, duplicate_msg("name", name, prev), span)
+            }
+            scope.getters.insert(move base, name.clone())
+        }
+        .Setter => {
+            if scope.plain.get_cloned_str(base) is .Some(prev) {
+                fail sm.error_at(.DuplicateName, duplicate_msg("name", name, prev), span)
+            }
+            if scope.setters.get_cloned_str(base) is .Some(prev) {
+                fail sm.error_at(.DuplicateName, duplicate_msg("name", name, prev), span)
+            }
+            scope.setters.insert(move base, name.clone())
+            scope.setter_records.push((name.clone(), span))
+        }
+    }
+    scope.raw.insert(name.clone(), true)
+}
+
+/// Verify that every setter registered in `scope` has a matching getter.
+priv fn NameScope.check_setters(scope: NameScope, sm: SourceMap) fails { WitError } {
+    for rec in scope.setter_records {
+        let sname: str = rec.0.clone()
+        let span: Span = rec.1
+        let getter: str = setter_to_getter_name(sname)
+        if !scope.raw.contains_str(getter) {
+            fail sm.error_at(.ValidationError, "setter `${sname}` has no corresponding getter `${getter}`", span)
+        }
+    }
+}
+
+/// Replace `[set]` with `[get]` in a setter's component name.
+priv fn setter_to_getter_name(name: str) -> str {
+    let idx: u64 = name.find("[set]") ?? 0u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len())
+    out.push_str(name[0u64..idx])
+    out.push_str("[get]")
+    if idx + 5u64 < name.len() {
+        out.push_str(name[(idx + 5u64)..name.len()])
+    }
+    out.to_str() ?? name.clone()
+}
+
+priv fn duplicate_msg(desc: str, cur: str, prev: str) -> str {
+    if cur == prev {
+        "duplicate ${desc} `${cur}`"
+    } else {
+        "${desc} `${cur}` conflicts with previous ${desc} `${prev}` (names must be strongly unique)"
+    }
+}
+
+/// Validate strong kebab-case uniqueness of a list of identifiers (fields, cases, flags).
+priv fn check_unique_ids(desc: str, ids: [AstId], sm: SourceMap, span_off: u64) fails { WitError } {
+    let seen: std.SecureMap<str, str> = new_str_map<str>()
+    for id in ids {
+        let canon: str = kebab_canonical(id.name)
+        if seen.get_cloned_str(canon) is .Some(prev) {
+            fail sm.error_at(.DuplicateName, duplicate_msg(desc, id.name, prev), shift_span(id.span, span_off))
+        }
+        seen.insert(move canon, id.name.clone())
+    }
+}
+
+priv fn shift_span(s: Span, off: u64) -> Span {
+    if s.is_known() {
+        Span.new(s.start + off, s.end + off)
+    } else {
+        s
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Attribute Resolution Helpers
+// ---------------------------------------------------------------------------
+
+priv fn resolve_stability(attrs: [AstAttribute], sm: SourceMap, span_off: u64) -> Stability fails { WitError } {
+    let since_opt: Option<SemVer> = .None
+    let since_span: Span = Span.unknown()
+    let dep_opt: Option<SemVer> = .None
+    let dep_span: Span = Span.unknown()
+    let feat_opt: Option<str> = .None
+    for attr in attrs {
+        match attr {
+            .Since { span, version } => {
+                if since_opt.is_some() {
+                    fail sm.error_at(.ValidationError, "cannot specify @since twice", shift_span(span, span_off))
+                }
+                since_opt = .Some(version.clone())
+                since_span = shift_span(span, span_off)
+            }
+            .Deprecated { span, version } => {
+                if dep_opt.is_some() {
+                    fail sm.error_at(.ValidationError, "cannot specify @deprecated twice", shift_span(span, span_off))
+                }
+                dep_opt = .Some(version.clone())
+                dep_span = shift_span(span, span_off)
+            }
+            .Unstable { span, feature } => {
+                if feat_opt.is_some() {
+                    fail sm.error_at(.ValidationError, "cannot specify @unstable twice", shift_span(span, span_off))
+                }
+                feat_opt = .Some(feature.name.clone())
+            }
+            .ExternalId { .. } => (),
+        }
+    }
+    match (since_opt, feat_opt) {
+        (.Some(since), .None) => .Stable { since, deprecated: dep_opt },
+        (.None, .Some(feature)) => .Unstable { feature, deprecated: dep_opt },
+        (.Some(_), .Some(_)) => fail sm.error_at(.ValidationError, "cannot specify both @since and @unstable", since_span),
+        (.None, .None) => {
+            if dep_opt.is_some() {
+                fail sm.error_at(.ValidationError, "cannot specify @deprecated without @since or @unstable", dep_span)
+            }
+            .Unknown
+        }
+    }
+}
+
+priv fn resolve_external_id(attrs: [AstAttribute], sm: SourceMap, span_off: u64) -> Option<str> fails { WitError } {
+    let found: Option<str> = .None
+    for attr in attrs {
+        if attr is .ExternalId { span, id } {
+            if found.is_some() {
+                fail sm.error_at(.ValidationError, "cannot specify @external-id twice", shift_span(span, span_off))
+            }
+            found = .Some(id.clone())
+        }
+    }
+    found
+}
+
+priv fn ast_pkg_to_name(p: AstPackageName) -> PackageName {
+    PackageName {
+        ns: p.ns.name.clone(),
+        name: p.name.name.clone(),
+        version: p.version.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Intra-Package Resolver (`PkgBuilder`) -> `UnresolvedPackage`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum TypeOrItem {
+    Type(TypeId),
+    Func,
+}
+
+@derive(Copy, Eq, Show)
+priv enum WorldOrIfaceKind {
+    Interface,
+    World,
+    Unknown,
+}
+
+/// Entry mapping a type name in an interface/world scope to its `TypeOrItem` and definition span.
+@derive(Copy, Eq, Show)
+priv struct LookupEntry {
+    priv entry: TypeOrItem,
+    priv span: Span,
+}
+
+/// Stateful intra-package resolver combining one or more AST files belonging to one WIT package.
+priv struct PkgBuilder {
+    priv sm: SourceMap,
+    priv pkg_name: Option<(PackageName, Span)>,
+    priv pkg_docs: Docs,
+    priv files: Vec<(AstDocument, u64)>,
+
+    priv types: Vec<TypeDef>,
+    priv interfaces: Vec<Interface>,
+    priv worlds: Vec<World>,
+
+    priv anon_types: std.SecureMap<str, TypeId>,
+
+    priv foreign_deps: Vec<ForeignDepEntry>,
+    priv foreign_dep_map: std.SecureMap<str, u64>,
+    priv foreign_interfaces: std.SecureMap<u64, bool>,
+    priv foreign_worlds: std.SecureMap<u64, bool>,
+
+    priv package_items: std.SecureMap<str, ForeignStubId>,
+    priv file_items: Vec<std.SecureMap<str, ForeignStubId>>,
+    priv iface_lookups: Vec<std.SecureMap<str, LookupEntry>>,
+
+    priv cur_file_idx: u64,
+    priv cur_span_off: u64,
+    priv cur_type_lookup: std.SecureMap<str, LookupEntry>,
+    priv cur_type_names: Vec<str>,
+
+    priv required_resource_types: Vec<(TypeId, Span)>,
+}
+
+priv fn PkgBuilder.new(sm: SourceMap) -> PkgBuilder {
+    PkgBuilder {
+        sm: sm.clone(),
+        pkg_name: .None,
+        pkg_docs: Docs.empty(),
+        files: [],
+        types: [],
+        interfaces: [],
+        worlds: [],
+        anon_types: new_str_map<TypeId>(),
+        foreign_deps: [],
+        foreign_dep_map: new_str_map<u64>(),
+        foreign_interfaces: new_u64_map<bool>(),
+        foreign_worlds: new_u64_map<bool>(),
+        package_items: new_str_map<ForeignStubId>(),
+        file_items: [],
+        iface_lookups: [],
+        cur_file_idx: 0u64,
+        cur_span_off: 0u64,
+        cur_type_lookup: new_str_map<LookupEntry>(),
+        cur_type_names: [],
+        required_resource_types: [],
+    }
+}
+
+priv fn PkgBuilder.alloc_interface(mut b: PkgBuilder, name: Option<str>, span: Span) -> InterfaceId {
+    let idx: u64 = b.interfaces.len()
+    b.interfaces.push(Interface.empty(name, span))
+    b.iface_lookups.push(new_str_map<LookupEntry>())
+    InterfaceId { index: idx }
+}
+
+priv fn PkgBuilder.alloc_world(mut b: PkgBuilder, name: str, span: Span) -> WorldId {
+    let idx: u64 = b.worlds.len()
+    b.worlds.push(World.empty(name, span))
+    WorldId { index: idx }
+}
+
+priv fn PkgBuilder.alloc_type(mut b: PkgBuilder, move td: TypeDef) -> TypeId {
+    let idx: u64 = b.types.len()
+    b.types.push(move td)
+    TypeId { index: idx }
+}
+
+/// Push one AST document belonging to this package (after top-level nested packages were extracted).
+priv fn PkgBuilder.push_doc(mut b: PkgBuilder, move doc: AstDocument, span_off: u64) fails { WitError } {
+    if doc.package_id is .Some(hdr) {
+        let cur_name: PackageName = ast_pkg_to_name(hdr)
+        let cur_span: Span = shift_span(hdr.span, span_off)
+        if b.pkg_name is .Some((prev_name, _)) {
+            if prev_name != cur_name {
+                let c_str: str = cur_name.format()
+                let p_str: str = prev_name.format()
+                fail b.sm.error_at(.ValidationError, "package identifier `${c_str}` does not match previous package `${p_str}`", cur_span)
+            }
+        }
+        b.pkg_name = .Some((cur_name, cur_span))
+
+        let d: Docs = normalize_docs(hdr.docs)
+        if d.contents.is_some() {
+            if b.pkg_docs.contents.is_some() {
+                fail b.sm.error_at(.ValidationError, "found doc comments on multiple `package` headers", shift_span(hdr.docs.span, span_off))
+            }
+            b.pkg_docs = d
+        }
+    }
+
+    // Disallow nested packages inside nested packages.
+    for item in doc.items {
+        if item is .Package(nested) {
+            let nspan: Span = match nested.package_id {
+                .Some(p) => shift_span(p.span, span_off),
+                .None => Span.unknown(),
+            }
+            fail b.sm.error_at(.ValidationError, "nested packages must be placed at the top level", nspan)
+        }
+    }
+
+    b.files.push((move doc, span_off))
+}
+
+/// Register a foreign package dependency (`ns:pkg/item[@ver]`) if not yet recorded.
+priv fn PkgBuilder.register_foreign_dep(
+    mut b: PkgBuilder,
+    path: AstUsePath,
+    attrs: [AstAttribute],
+    kind: WorldOrIfaceKind,
+    span_off: u64,
+) fails { WitError } {
+    let .Package { pkg, name } = path else { return }
+    let stab: Stability = resolve_stability(attrs, b.sm, span_off)?
+    let pname: PackageName = ast_pkg_to_name(pkg)
+    let pkey: str = pname.format()
+    let dep_key: str = "${pkey}/${name.name}"
+    if b.foreign_dep_map.get_cloned_str(dep_key) is .Some(idx) {
+        b.foreign_deps[idx].stabilities.push(move stab)
+        return
+    }
+    let item_span: Span = shift_span(name.span, span_off)
+    let stub: ForeignStubId = match kind {
+        .World => {
+            let wid: WorldId = b.alloc_world(name.name, item_span)
+            b.foreign_worlds.insert(wid.index, true)
+            .World(wid)
+        }
+        .Interface | .Unknown => {
+            let iid: InterfaceId = b.alloc_interface(.Some(name.name.clone()), item_span)
+            b.foreign_interfaces.insert(iid.index, true)
+            .Interface(iid)
+        }
+    }
+    let idx: u64 = b.foreign_deps.len()
+    let stabs: Vec<Stability> = []
+    stabs.push(move stab)
+    b.foreign_deps.push(ForeignDepEntry {
+        pkg_name: pname,
+        pkg_key: pkey,
+        item_name: name.name.clone(),
+        stub_id: stub,
+        span: shift_span(pkg.span, span_off),
+        stabilities: stabs,
+    })
+    b.foreign_dep_map.insert(move dep_key, idx)
+}
+
+/// Walk every `AstUsePath` in all files to discover and stub foreign package dependencies.
+priv fn PkgBuilder.populate_foreign_deps(mut b: PkgBuilder) fails { WitError } {
+    let nf: u64 = b.files.len()
+    let fi: u64 = 0u64
+    while fi < nf {
+        let doc: AstDocument = b.files[fi].0.clone()
+        let off: u64 = b.files[fi].1
+        for top in doc.items {
+            match top {
+                .Use(u) => b.register_foreign_dep(u.item, u.attrs.view_of(), .Unknown, off)?,
+                .Interface(iface) => {
+                    for it in iface.items {
+                        if it is .Use(u) {
+                            b.register_foreign_dep(u.from, u.attrs.view_of(), .Interface, off)?
+                        }
+                    }
+                }
+                .World(w) => {
+                    for wi in w.items {
+                        match wi {
+                            .Use(u) => b.register_foreign_dep(u.from, u.attrs.view_of(), .Interface, off)?,
+                            .Include(inc) => b.register_foreign_dep(inc.from, inc.attrs.view_of(), .World, off)?,
+                            .Import { attrs, kind, .. } => b.register_extern_foreign(kind, attrs.view_of(), off)?,
+                            .Export { attrs, kind, .. } => b.register_extern_foreign(kind, attrs.view_of(), off)?,
+                            .TypeDef(_) => (),
+                        }
+                    }
+                }
+                .Package(_) => (),
+            }
+        }
+        fi += 1u64
+    }
+}
+
+priv fn PkgBuilder.register_extern_foreign(mut b: PkgBuilder, kind: AstExternKind, attrs: [AstAttribute], off: u64) fails { WitError } {
+    match kind {
+        .Interface { items, .. } => {
+            for it in items {
+                if it is .Use(u) {
+                    b.register_foreign_dep(u.from, u.attrs.view_of(), .Interface, off)?
+                }
+            }
+        }
+        .Path { path } => b.register_foreign_dep(path, attrs, .Interface, off)?,
+        .NamedPath { path, .. } => b.register_foreign_dep(path, attrs, .Interface, off)?,
+        .Func { .. } => (),
+    }
+}
+
+/// Discover all local interfaces & worlds, validate uniqueness, and topologically sort them.
+priv fn PkgBuilder.populate_ast_items(mut b: PkgBuilder) -> (Vec<InterfaceId>, Vec<WorldId>) fails { WitError } {
+    // Pass 1: collect all package-level interface/world names and check strong uniqueness.
+    let node_names: Vec<str> = []
+    let node_spans: Vec<Span> = []
+    let node_is_world: Vec<bool> = []
+    let pkg_seen_canon: std.SecureMap<str, str> = new_str_map<str>()
+    let pkg_name_to_node: std.SecureMap<str, u64> = new_str_map<u64>()
+
+    let nf: u64 = b.files.len()
+    let fi: u64 = 0u64
+    while fi < nf {
+        let doc: view AstDocument = b.files[fi].0
+        let off: u64 = b.files[fi].1
+        for top in doc.items {
+            match top {
+                .Interface(iface) => {
+                    let canon: str = kebab_canonical(iface.name.name)
+                    if pkg_seen_canon.get_cloned_str(canon) is .Some(prev) {
+                        fail b.sm.error_at(.DuplicateName, duplicate_msg("item", iface.name.name, prev), shift_span(iface.name.span, off))
+                    }
+                    let idx: u64 = node_names.len()
+                    pkg_seen_canon.insert(move canon, iface.name.name.clone())
+                    pkg_name_to_node.insert(iface.name.name.clone(), idx)
+                    node_names.push(iface.name.name.clone())
+                    node_spans.push(shift_span(iface.name.span, off))
+                    node_is_world.push(false)
+                }
+                .World(w) => {
+                    let canon: str = kebab_canonical(w.name.name)
+                    if pkg_seen_canon.get_cloned_str(canon) is .Some(prev) {
+                        fail b.sm.error_at(.DuplicateName, duplicate_msg("item", w.name.name, prev), shift_span(w.name.span, off))
+                    }
+                    let idx: u64 = node_names.len()
+                    pkg_seen_canon.insert(move canon, w.name.name.clone())
+                    pkg_name_to_node.insert(w.name.name.clone(), idx)
+                    node_names.push(w.name.name.clone())
+                    node_spans.push(shift_span(w.name.span, off))
+                    node_is_world.push(true)
+                }
+                .Use(_) | .Package(_) => (),
+            }
+        }
+        fi += 1u64
+    }
+
+    // Pass 2: validate file-local namespaces (including top-level `use`) and collect dependency edges.
+    let edges: Vec<Vec<TopoEdge>> = Vec.with_capacity<Vec<TopoEdge>>(node_names.len())
+    let k: u64 = 0u64
+    while k < node_names.len() {
+        edges.push([])
+        k += 1u64
+    }
+
+    fi = 0u64
+    while fi < nf {
+        let doc: view AstDocument = b.files[fi].0
+        let off: u64 = b.files[fi].1
+        // File-level alias table: local name -> "" if foreign, else target local item name.
+        let file_ns: std.SecureMap<str, str> = new_str_map<str>()
+        let file_canon: std.SecureMap<str, str> = new_str_map<str>()
+        for top in doc.items {
+            match top {
+                .Use(u) => {
+                    if !u.attrs.is_empty() {
+                        fail b.sm.error_at(.ValidationError, "attributes are not allowed on top-level `use`", shift_span(u.span, off))
+                    }
+                    let bound: AstId = match u.as_name {
+                        .Some(a) => a.clone(),
+                        .None => u.item.target_name(),
+                    }
+                    let canon: str = kebab_canonical(bound.name)
+                    if file_canon.get_cloned_str(canon) is .Some(prev) {
+                        fail b.sm.error_at(.DuplicateName, duplicate_msg("name in file", bound.name, prev), shift_span(bound.span, off))
+                    }
+                    file_canon.insert(move canon, bound.name.clone())
+                    let target: str = match u.item {
+                        .Id(id) => id.name.clone(),
+                        .Package { .. } => "",
+                    }
+                    file_ns.insert(bound.name.clone(), move target)
+                }
+                .Interface(iface) => {
+                    let canon: str = kebab_canonical(iface.name.name)
+                    if file_canon.get_cloned_str(canon) is .Some(prev) {
+                        fail b.sm.error_at(.DuplicateName, duplicate_msg("name in file", iface.name.name, prev), shift_span(iface.name.span, off))
+                    }
+                    file_canon.insert(move canon, iface.name.name.clone())
+                    file_ns.insert(iface.name.name.clone(), iface.name.name.clone())
+                }
+                .World(w) => {
+                    let canon: str = kebab_canonical(w.name.name)
+                    if file_canon.get_cloned_str(canon) is .Some(prev) {
+                        fail b.sm.error_at(.DuplicateName, duplicate_msg("name in file", w.name.name, prev), shift_span(w.name.span, off))
+                    }
+                    file_canon.insert(move canon, w.name.name.clone())
+                    file_ns.insert(w.name.name.clone(), w.name.name.clone())
+                }
+                .Package(_) => (),
+            }
+        }
+
+        // Record edges: interface `use` -> local interface, world `include` -> local world.
+        for top in doc.items {
+            match top {
+                .Interface(iface) => {
+                    let .Some(node_idx) = pkg_name_to_node.get_cloned_str(iface.name.name) else { continue }
+                    for it in iface.items {
+                        if it is .Use(u) {
+                            if u.from is .Id(id) {
+                                add_local_edge(mut edges[node_idx], id, file_ns, pkg_name_to_node, b.sm, off)?
+                            }
+                        }
+                    }
+                }
+                .World(w) => {
+                    let .Some(node_idx) = pkg_name_to_node.get_cloned_str(w.name.name) else { continue }
+                    for wi in w.items {
+                        if wi is .Include(inc) {
+                            if inc.from is .Id(id) {
+                                add_local_edge(mut edges[node_idx], id, file_ns, pkg_name_to_node, b.sm, off)?
+                            }
+                        }
+                    }
+                }
+                .Use(_) | .Package(_) => (),
+            }
+        }
+        fi += 1u64
+    }
+
+    let sorted: Vec<u64> = toposort_nodes("interface or world", node_names.view_of(), edges.view_of(), b.sm, false)?
+
+    // Pass 3: allocate interfaces and worlds in topological order.
+    let iface_order: Vec<InterfaceId> = []
+    let world_order: Vec<WorldId> = []
+    for idx in sorted {
+        let name: str = node_names[idx].clone()
+        let span: Span = node_spans[idx]
+        if node_is_world[idx] {
+            let wid: WorldId = b.alloc_world(name, span)
+            b.package_items.insert(move name, .World(wid))
+            world_order.push(wid)
+        } else {
+            let iid: InterfaceId = b.alloc_interface(.Some(name.clone()), span)
+            b.package_items.insert(move name, .Interface(iid))
+            iface_order.push(iid)
+        }
+    }
+
+    // Pass 4: build per-file lookup maps (resolving top-level `use`).
+    fi = 0u64
+    while fi < nf {
+        let doc: view AstDocument = b.files[fi].0
+        let off: u64 = b.files[fi].1
+        let fitems: std.SecureMap<str, ForeignStubId> = new_str_map<ForeignStubId>()
+        for top in doc.items {
+            match top {
+                .Use(u) => {
+                    let bound: AstId = match u.as_name {
+                        .Some(a) => a.clone(),
+                        .None => u.item.target_name(),
+                    }
+                    let target_stub: ForeignStubId = match u.item {
+                        .Id(id) => {
+                            let .Some(st) = b.package_items.get_cloned_str(id.name) else {
+                                fail b.sm.error_at(.ItemNotFound, "interface or world `${id.name}` does not exist", shift_span(id.span, off))
+                            }
+                            st
+                        }
+                        .Package { pkg, name } => {
+                            let pkey: str = ast_pkg_to_name(pkg).format()
+                            let dkey: str = "${pkey}/${name.name}"
+                            let .Some(didx) = b.foreign_dep_map.get_cloned_str(dkey) else {
+                                fail b.sm.error_at(.ItemNotFound, "foreign dependency `${dkey}` not found", shift_span(name.span, off))
+                            }
+                            b.foreign_deps[didx].stub_id
+                        }
+                    }
+                    fitems.insert(bound.name.clone(), target_stub)
+                }
+                .Interface(iface) => {
+                    let .Some(st) = b.package_items.get_cloned_str(iface.name.name) else { continue }
+                    fitems.insert(iface.name.name.clone(), st)
+                }
+                .World(w) => {
+                    let .Some(st) = b.package_items.get_cloned_str(w.name.name) else { continue }
+                    fitems.insert(w.name.name.clone(), st)
+                }
+                .Package(_) => (),
+            }
+        }
+        b.file_items.push(move fitems)
+        fi += 1u64
+    }
+
+    (iface_order, world_order)
+}
+
+priv fn add_local_edge(
+    mut edge_list: Vec<TopoEdge>,
+    id: AstId,
+    file_ns: std.SecureMap<str, str>,
+    pkg_name_to_node: std.SecureMap<str, u64>,
+    sm: SourceMap,
+    off: u64,
+) fails { WitError } {
+    let span: Span = shift_span(id.span, off)
+    if file_ns.get_cloned_str(id.name) is .Some(mapped) {
+        if mapped.is_empty() {
+            // Foreign top-level use alias: no local intra-package dependency edge.
+            return
+        }
+        edge_list.push(TopoEdge { target: mapped, span })
+        return
+    }
+    if pkg_name_to_node.contains_str(id.name) {
+        edge_list.push(TopoEdge { target: id.name.clone(), span })
+        return
+    }
+    fail sm.error_at(.ItemNotFound, "interface or world `${id.name}` does not exist", span)
+}
+
+/// Resolve an `AstUsePath` in the current file context to `(ForeignStubId, item_name, span)`.
+priv fn PkgBuilder.resolve_path(b: PkgBuilder, path: AstUsePath) -> (ForeignStubId, str, Span) fails { WitError } {
+    match path {
+        .Id(id) => {
+            let span: Span = shift_span(id.span, b.cur_span_off)
+            if b.file_items[b.cur_file_idx].get_cloned_str(id.name) is .Some(st) {
+                return (st, id.name.clone(), span)
+            }
+            if b.package_items.get_cloned_str(id.name) is .Some(st) {
+                return (st, id.name.clone(), span)
+            }
+            fail b.sm.error_at(.ItemNotFound, "interface or world `${id.name}` does not exist", span)
+        }
+        .Package { pkg, name } => {
+            let span: Span = shift_span(name.span, b.cur_span_off)
+            let pkey: str = ast_pkg_to_name(pkg).format()
+            let dkey: str = "${pkey}/${name.name}"
+            let .Some(didx) = b.foreign_dep_map.get_cloned_str(dkey) else {
+                fail b.sm.error_at(.ItemNotFound, "foreign dependency `${dkey}` not found", span)
+            }
+            (b.foreign_deps[didx].stub_id, name.name.clone(), span)
+        }
+    }
+}
+
+priv fn PkgBuilder.extract_iface(b: PkgBuilder, stub: ForeignStubId, name: str, span: Span) -> InterfaceId fails { WitError } {
+    match stub {
+        .Interface(id) => id,
+        .World(_) => fail b.sm.error_at(.ValidationError, "name `${name}` is defined as a world, not an interface", span),
+    }
+}
+
+priv fn PkgBuilder.extract_world(b: PkgBuilder, stub: ForeignStubId, name: str, span: Span) -> WorldId fails { WitError } {
+    match stub {
+        .World(id) => id,
+        .Interface(_) => fail b.sm.error_at(.ValidationError, "name `${name}` is defined as an interface, not a world", span),
+    }
+}
+
+/// Allocate `TypeDefKind.Unknown` placeholders on foreign stub interfaces for all imported type names.
+priv fn PkgBuilder.populate_foreign_types(mut b: PkgBuilder) fails { WitError } {
+    let nf: u64 = b.files.len()
+    let fi: u64 = 0u64
+    while fi < nf {
+        b.cur_file_idx = fi
+        b.cur_span_off = b.files[fi].1
+        let doc: AstDocument = b.files[fi].0.clone()
+        for top in doc.items {
+            match top {
+                .Interface(iface) => {
+                    for it in iface.items {
+                        if it is .Use(u) {
+                            b.populate_foreign_use(u)?
+                        }
+                    }
+                }
+                .World(w) => {
+                    for wi in w.items {
+                        match wi {
+                            .Use(u) => b.populate_foreign_use(u)?,
+                            .Import { kind: .Interface { items, .. }, .. } => {
+                                for it in items {
+                                    if it is .Use(u) { b.populate_foreign_use(u)? }
+                                }
+                            }
+                            .Export { kind: .Interface { items, .. }, .. } => {
+                                for it in items {
+                                    if it is .Use(u) { b.populate_foreign_use(u)? }
+                                }
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+        fi += 1u64
+    }
+}
+
+priv fn PkgBuilder.populate_foreign_use(mut b: PkgBuilder, u: AstUse) fails { WitError } {
+    let (stub, name, span): (ForeignStubId, str, Span) = b.resolve_path(u.from)?
+    let iface_id: InterfaceId = b.extract_iface(stub, name, span)?
+    if !b.foreign_interfaces.contains(iface_id.index) {
+        return
+    }
+    let stab: Stability = resolve_stability(u.attrs.view_of(), b.sm, b.cur_span_off)?
+    let ext_id: Option<str> = resolve_external_id(u.attrs.view_of(), b.sm, b.cur_span_off)?
+    for uname in u.names {
+        if b.iface_lookups[iface_id.index].contains_str(uname.name.name) {
+            continue
+        }
+        let uspan: Span = shift_span(uname.name.span, b.cur_span_off)
+        let tid: TypeId = b.alloc_type(TypeDef {
+            name: .Some(uname.name.name.clone()),
+            kind: .Unknown,
+            owner: .Interface(iface_id),
+            docs: Docs.empty(),
+            stability: stab.clone(),
+            span: uspan,
+            external_id: ext_id.clone(),
+        })
+        b.iface_lookups[iface_id.index].insert(uname.name.name.clone(), LookupEntry { entry: .Type(tid), span: uspan })
+        b.interfaces[iface_id.index].types.insert(uname.name.name.clone(), tid)
+    }
+}
+
+/// Collect local type name references from an `AstType` for topological sorting.
+priv fn collect_ast_type_deps(ty: AstType, mut deps: Vec<TopoEdge>, span_off: u64) {
+    match ty {
+        .Bool(_) | .U8(_) | .U16(_) | .U32(_) | .U64(_) | .S8(_) | .S16(_) | .S32(_) | .S64(_)
+        | .F32(_) | .F64(_) | .Char(_) | .String(_) | .ErrorContext(_)
+        | .Flags { .. } | .Enum { .. } | .Resource { .. } => (),
+        .Name(id) => deps.push(TopoEdge { target: id.name.clone(), span: shift_span(id.span, span_off) }),
+        .Own { resource, .. } => deps.push(TopoEdge { target: resource.name.clone(), span: shift_span(resource.span, span_off) }),
+        .Borrow { resource, .. } => deps.push(TopoEdge { target: resource.name.clone(), span: shift_span(resource.span, span_off) }),
+        .List { ty: inner, .. } => collect_ast_type_deps(inner.get(), mut deps, span_off),
+        .FixedLengthList { ty: inner, .. } => collect_ast_type_deps(inner.get(), mut deps, span_off),
+        .Option { ty: inner, .. } => collect_ast_type_deps(inner.get(), mut deps, span_off),
+        .Map { key, value, .. } => {
+            collect_ast_type_deps(key.get(), mut deps, span_off)
+            collect_ast_type_deps(value.get(), mut deps, span_off)
+        }
+        .Result { ok, err, .. } => {
+            if ok is .Some(o) { collect_ast_type_deps(o.get(), mut deps, span_off) }
+            if err is .Some(e) { collect_ast_type_deps(e.get(), mut deps, span_off) }
+        }
+        .Future { ty: inner, .. } => {
+            if inner is .Some(t) { collect_ast_type_deps(t.get(), mut deps, span_off) }
+        }
+        .Stream { ty: inner, .. } => {
+            if inner is .Some(t) { collect_ast_type_deps(t.get(), mut deps, span_off) }
+        }
+        .Tuple { types, .. } => {
+            for t in types { collect_ast_type_deps(t, mut deps, span_off) }
+        }
+        .Record { fields, .. } => {
+            for f in fields { collect_ast_type_deps(f.ty, mut deps, span_off) }
+        }
+        .Variant { cases, .. } => {
+            for c in cases {
+                if c.ty is .Some(cty) { collect_ast_type_deps(cty, mut deps, span_off) }
+            }
+        }
+    }
+}
+
+/// Register a type or item name in the current interface/world lookup table.
+priv fn PkgBuilder.define_local_type(mut b: PkgBuilder, name: AstId, entry: TypeOrItem) fails { WitError } {
+    let span: Span = shift_span(name.span, b.cur_span_off)
+    if b.cur_type_lookup.contains_str(name.name) {
+        fail b.sm.error_at(.DuplicateName, "name `${name.name}` is defined more than once", span)
+    }
+    b.cur_type_lookup.insert(name.name.clone(), LookupEntry { entry, span })
+    b.cur_type_names.push(name.name.clone())
+}
+
+/// Resolve all `use` statements and `TypeDef` declarations in an interface or world scope.
+priv fn PkgBuilder.resolve_scope_types(
+    mut b: PkgBuilder,
+    owner: TypeOwner,
+    uses: [AstUse],
+    defs: [AstTypeDef],
+) fails { WitError } {
+    b.cur_type_lookup = new_str_map<LookupEntry>()
+    b.cur_type_names = []
+
+    // 1. Resolve all `use` statements into local type aliases.
+    for u in uses {
+        let (stub, iname, ispan): (ForeignStubId, str, Span) = b.resolve_path(u.from)?
+        let from_iface: InterfaceId = b.extract_iface(stub, iname, ispan)?
+        let stab: Stability = resolve_stability(u.attrs.view_of(), b.sm, b.cur_span_off)?
+        let ext_id: Option<str> = resolve_external_id(u.attrs.view_of(), b.sm, b.cur_span_off)?
+        for uname in u.names {
+            let uspan: Span = shift_span(uname.name.span, b.cur_span_off)
+            let .Some(found) = b.iface_lookups[from_iface.index].get_cloned_str(uname.name.name) else {
+                fail b.sm.error_at(.ItemNotFound, "name `${uname.name.name}` does not exist in interface `${iname}`", uspan)
+            }
+            let target_tid: TypeId = match found.entry {
+                .Type(tid) => tid,
+                .Func => fail b.sm.error_at(.ValidationError, "cannot import function `${uname.name.name}` via `use`", uspan),
+            }
+            let local_id: AstId = match uname.as_name {
+                .Some(a) => a.clone(),
+                .None => uname.name.clone(),
+            }
+            let alias_tid: TypeId = b.alloc_type(TypeDef {
+                name: .Some(local_id.name.clone()),
+                kind: .Type(.Id(target_tid)),
+                owner,
+                docs: Docs.empty(),
+                stability: stab.clone(),
+                span: uspan,
+                external_id: ext_id.clone(),
+            })
+            b.define_local_type(local_id, .Type(alias_tid))?
+        }
+    }
+
+    // 2. Build topological dependency graph of all types (imported + locally defined).
+    let nodes: Vec<str> = []
+    let edges: Vec<Vec<TopoEdge>> = []
+    let def_index_map: std.SecureMap<str, u64> = new_str_map<u64>()
+    let seen_node: std.SecureMap<str, bool> = new_str_map<bool>()
+
+    for uname_key in b.cur_type_names {
+        if !seen_node.contains_str(uname_key) {
+            seen_node.insert(uname_key.clone(), true)
+            nodes.push(uname_key.clone())
+            edges.push([])
+        }
+    }
+
+    let di: u64 = 0u64
+    let nd: u64 = defs.len()
+    while di < nd {
+        let d: view AstTypeDef = defs[di]
+        if def_index_map.contains_str(d.name.name) || seen_node.contains_str(d.name.name) {
+            fail b.sm.error_at(.DuplicateName, "name `${d.name.name}` is defined more than once", shift_span(d.name.span, b.cur_span_off))
+        }
+        seen_node.insert(d.name.name.clone(), true)
+        def_index_map.insert(d.name.name.clone(), di)
+        let deps: Vec<TopoEdge> = []
+        collect_ast_type_deps(d.ty, mut deps, b.cur_span_off)
+        nodes.push(d.name.name.clone())
+        edges.push(move deps)
+        di += 1u64
+    }
+
+    let order: Vec<u64> = toposort_nodes("type", nodes.view_of(), edges.view_of(), b.sm, true)?
+
+    // 3. Allocate each locally defined type in topological order.
+    for nidx in order {
+        let tname: view str = nodes[nidx]
+        let .Some(def_i) = def_index_map.get_cloned_str(tname) else { continue }
+        let def: view AstTypeDef = defs[def_i]
+        let docs: Docs = normalize_docs(def.docs)
+        let stab: Stability = resolve_stability(def.attrs.view_of(), b.sm, b.cur_span_off)?
+        let ext_id: Option<str> = resolve_external_id(def.attrs.view_of(), b.sm, b.cur_span_off)?
+        let kind: TypeDefKind = b.resolve_ast_type_def(def.ty, stab)?
+        let tid: TypeId = b.alloc_type(TypeDef {
+            name: .Some(def.name.name.clone()),
+            kind,
+            owner,
+            docs,
+            stability: stab,
+            span: shift_span(def.name.span, b.cur_span_off),
+            external_id: ext_id,
+        })
+        b.define_local_type(def.name, .Type(tid))?
+    }
+}
+
+/// Resolve a named `AstType` into its `TypeDefKind` (validating aggregate rules).
+priv fn PkgBuilder.resolve_ast_type_def(mut b: PkgBuilder, ty: AstType, stab: Stability) -> TypeDefKind fails { WitError } {
+    match ty {
+        .Bool(_) => .Type(.Bool),
+        .U8(_) => .Type(.U8),
+        .U16(_) => .Type(.U16),
+        .U32(_) => .Type(.U32),
+        .U64(_) => .Type(.U64),
+        .S8(_) => .Type(.S8),
+        .S16(_) => .Type(.S16),
+        .S32(_) => .Type(.S32),
+        .S64(_) => .Type(.S64),
+        .F32(_) => .Type(.F32),
+        .F64(_) => .Type(.F64),
+        .Char(_) => .Type(.Char),
+        .String(_) => .Type(.String),
+        .ErrorContext(_) => .Type(.ErrorContext),
+        .Name(id) => .Type(.Id(b.resolve_type_name(id)?)),
+        .List { ty: inner, .. } => .List(b.resolve_inline_type(inner.get(), stab)?),
+        .FixedLengthList { span, ty: inner, size } => {
+            if size == 0u32 {
+                fail b.sm.error_at(.ValidationError, "fixed-length lists must have more than zero elements", shift_span(span, b.cur_span_off))
+            }
+            .FixedLengthList { ty: b.resolve_inline_type(inner.get(), stab)?, size }
+        }
+        .Map { span, key, value } => {
+            let kty: Type = b.resolve_inline_type(key.get(), stab)?
+            let vty: Type = b.resolve_inline_type(value.get(), stab)?
+            let valid_key: bool = match kty {
+                .Bool | .U8 | .U16 | .U32 | .U64 | .S8 | .S16 | .S32 | .S64 | .Char | .String => true,
+                _ => false,
+            }
+            if !valid_key {
+                fail b.sm.error_at(.ValidationError, "invalid map key type: must be bool, integer, char, or string", shift_span(span, b.cur_span_off))
+            }
+            .Map { key: kty, value: vty }
+        }
+        .Option { ty: inner, .. } => .Option(b.resolve_inline_type(inner.get(), stab)?),
+        .Result { ok, err, .. } => {
+            let ok_r: Option<Type> = match ok {
+                .Some(o) => .Some(b.resolve_inline_type(o.get(), stab)?),
+                .None => .None,
+            }
+            let err_r: Option<Type> = match err {
+                .Some(e) => .Some(b.resolve_inline_type(e.get(), stab)?),
+                .None => .None,
+            }
+            .Result(ResultType { ok: ok_r, err: err_r })
+        }
+        .Future { ty: inner, .. } => {
+            let r: Option<Type> = match inner {
+                .Some(t) => .Some(b.resolve_inline_type(t.get(), stab)?),
+                .None => .None,
+            }
+            .Future(r)
+        }
+        .Stream { ty: inner, .. } => {
+            let r: Option<Type> = match inner {
+                .Some(t) => .Some(b.resolve_inline_type(t.get(), stab)?),
+                .None => .None,
+            }
+            .Stream(r)
+        }
+        .Own { resource, .. } => .Handle(.Own(b.validate_resource(resource)?)),
+        .Borrow { resource, .. } => .Handle(.Borrow(b.validate_resource(resource)?)),
+        .Resource { .. } => .Resource,
+        .Record { span, fields } => {
+            if fields.is_empty() {
+                fail b.sm.error_at(.ValidationError, "empty record", shift_span(span, b.cur_span_off))
+            }
+            let ids: Vec<AstId> = []
+            for f in fields { ids.push(f.name.clone()) }
+            check_unique_ids("field", ids.view_of(), b.sm, b.cur_span_off)?
+            let out: Vec<Field> = []
+            for f in fields {
+                out.push(Field {
+                    name: f.name.name.clone(),
+                    ty: b.resolve_inline_type(f.ty, stab)?,
+                    docs: normalize_docs(f.docs),
+                    span: shift_span(f.name.span, b.cur_span_off),
+                })
+            }
+            .Record(Record { fields: out })
+        }
+        .Flags { span, flags } => {
+            if flags.is_empty() {
+                fail b.sm.error_at(.ValidationError, "empty flags", shift_span(span, b.cur_span_off))
+            }
+            if flags.len() > 32u64 {
+                fail b.sm.error_at(.ValidationError, "cannot have more than 32 flags", shift_span(flags[32u64].name.span, b.cur_span_off))
+            }
+            let ids: Vec<AstId> = []
+            for f in flags { ids.push(f.name.clone()) }
+            check_unique_ids("flag", ids.view_of(), b.sm, b.cur_span_off)?
+            let out: Vec<Flag> = []
+            for f in flags {
+                out.push(Flag {
+                    name: f.name.name.clone(),
+                    docs: normalize_docs(f.docs),
+                    span: shift_span(f.name.span, b.cur_span_off),
+                })
+            }
+            .Flags(Flags { flags: out })
+        }
+        .Tuple { span, types } => {
+            if types.is_empty() {
+                fail b.sm.error_at(.ValidationError, "empty tuple", shift_span(span, b.cur_span_off))
+            }
+            let out: Vec<Type> = []
+            for t in types {
+                out.push(b.resolve_inline_type(t, stab)?)
+            }
+            .Tuple(Tuple { types: out })
+        }
+        .Variant { span, cases } => {
+            if cases.is_empty() {
+                fail b.sm.error_at(.ValidationError, "empty variant", shift_span(span, b.cur_span_off))
+            }
+            let ids: Vec<AstId> = []
+            for c in cases { ids.push(c.name.clone()) }
+            check_unique_ids("case", ids.view_of(), b.sm, b.cur_span_off)?
+            let out: Vec<Case> = []
+            for c in cases {
+                let cty: Option<Type> = match c.ty {
+                    .Some(t) => .Some(b.resolve_inline_type(t, stab)?),
+                    .None => .None,
+                }
+                out.push(Case {
+                    name: c.name.name.clone(),
+                    ty: cty,
+                    docs: normalize_docs(c.docs),
+                    span: shift_span(c.name.span, b.cur_span_off),
+                })
+            }
+            .Variant(Variant { cases: out })
+        }
+        .Enum { span, cases } => {
+            if cases.is_empty() {
+                fail b.sm.error_at(.ValidationError, "empty enum", shift_span(span, b.cur_span_off))
+            }
+            let ids: Vec<AstId> = []
+            for c in cases { ids.push(c.name.clone()) }
+            check_unique_ids("case", ids.view_of(), b.sm, b.cur_span_off)?
+            let out: Vec<EnumCase> = []
+            for c in cases {
+                out.push(EnumCase {
+                    name: c.name.name.clone(),
+                    docs: normalize_docs(c.docs),
+                    span: shift_span(c.name.span, b.cur_span_off),
+                })
+            }
+            .Enum(Enum { cases: out })
+        }
+    }
+}
+
+priv fn PkgBuilder.resolve_type_name(b: PkgBuilder, id: AstId) -> TypeId fails { WitError } {
+    let span: Span = shift_span(id.span, b.cur_span_off)
+    let .Some(found) = b.cur_type_lookup.get_cloned_str(id.name) else {
+        fail b.sm.error_at(.ItemNotFound, "type `${id.name}` does not exist", span)
+    }
+    match found.entry {
+        .Type(tid) => tid,
+        .Func => fail b.sm.error_at(.ValidationError, "cannot use function `${id.name}` as a type", span),
+    }
+}
+
+/// Validate that `id` resolves (following aliases) to a `Resource` or foreign `Unknown` type.
+priv fn PkgBuilder.validate_resource(mut b: PkgBuilder, id: AstId) -> TypeId fails { WitError } {
+    let tid: TypeId = b.resolve_type_name(id)?
+    let span: Span = shift_span(id.span, b.cur_span_off)
+    let cur: u64 = tid.index
+    let steps: u64 = 0u64
+    while steps < MAX_DEPTH && cur < b.types.len() {
+        match b.types[cur].kind {
+            .Resource => return tid,
+            .Type(.Id(next_id)) => {
+                cur = next_id.index
+                steps += 1u64
+            }
+            .Unknown => {
+                b.required_resource_types.push((TypeId { index: cur }, span))
+                return tid
+            }
+            _ => fail b.sm.error_at(.ValidationError, "type `${id.name}` used in a handle must be a resource", span),
+        }
+    }
+    fail b.sm.error_at(.DepthLimitExceeded, "type alias chain for resource `${id.name}` exceeds depth limit", span)
+}
+
+/// Inherit stability for anonymous types (e.g. `option<T>` inherits `T`'s stability when unknown).
+priv fn PkgBuilder.inherit_stability(b: PkgBuilder, kind: TypeDefKind, stab: Stability) -> Stability {
+    if !stab.is_unknown() { return stab.clone() }
+    match kind {
+        .Type(t) | .List(t) | .FixedLengthList { ty: t, .. } | .Option(t) => b.type_stability(t),
+        .Handle(.Own(id)) | .Handle(.Borrow(id)) => b.type_stability(.Id(id)),
+        .Map { key, value } => {
+            let ks: Stability = b.type_stability(key)
+            if !ks.is_unknown() { ks } else { b.type_stability(value) }
+        }
+        .Future(opt) | .Stream(opt) => match opt {
+            .Some(t) => b.type_stability(t),
+            .None => .Unknown,
+        },
+        .Result(r) => {
+            if r.ok is .Some(o) {
+                let s: Stability = b.type_stability(o)
+                if !s.is_unknown() { return s }
+            }
+            if r.err is .Some(e) {
+                return b.type_stability(e)
+            }
+            .Unknown
+        }
+        .Tuple(tup) => {
+            for t in tup.types {
+                let s: Stability = b.type_stability(t)
+                if !s.is_unknown() { return s }
+            }
+            .Unknown
+        }
+        _ => .Unknown,
+    }
+}
+
+priv fn PkgBuilder.type_stability(b: PkgBuilder, ty: Type) -> Stability {
+    match ty {
+        .Id(id) => if id.index < b.types.len() { b.types[id.index].stability.clone() } else { .Unknown },
+        _ => .Unknown,
+    }
+}
+
+/// Canonical interning key for anonymous `TypeDefKind`s.
+priv fn anon_type_key(kind: TypeDefKind) -> str {
+    match kind {
+        .Handle(.Borrow(id)) => "borrow:${id.index}",
+        .List(t) => "list:${type_sig(t)}",
+        .FixedLengthList { ty, size } => "flist:${type_sig(ty)}:${size}",
+        .Map { key, value } => "map:${type_sig(key)}:${type_sig(value)}",
+        .Option(t) => "opt:${type_sig(t)}",
+        .Result(r) => "res:${opt_type_sig(r.ok)}:${opt_type_sig(r.err)}",
+        .Future(o) => "fut:${opt_type_sig(o)}",
+        .Stream(o) => "stm:${opt_type_sig(o)}",
+        .Tuple(tup) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_str("tup:")
+            for t in tup.types {
+                out.push_str(type_sig(t))
+                out.push_byte(',')
+            }
+            out.to_str() ?? "tup:"
+        }
+        _ => "",
+    }
+}
+
+priv fn type_sig(t: Type) -> str {
+    match t {
+        .Bool => "b",
+        .U8 => "u8",
+        .U16 => "u16",
+        .U32 => "u32",
+        .U64 => "u64",
+        .S8 => "s8",
+        .S16 => "s16",
+        .S32 => "s32",
+        .S64 => "s64",
+        .F32 => "f32",
+        .F64 => "f64",
+        .Char => "c",
+        .String => "s",
+        .ErrorContext => "ec",
+        .Id(id) => "#${id.index}",
+    }
+}
+
+priv fn opt_type_sig(o: Option<Type>) -> str {
+    match o {
+        .Some(t) => type_sig(t),
+        .None => "_",
+    }
+}
+
+/// Resolve an inline `AstType` expression, interning anonymous composite types.
+priv fn PkgBuilder.resolve_inline_type(mut b: PkgBuilder, ty: AstType, stab: Stability) -> Type fails { WitError } {
+    let span: Span = shift_span(ty.span(), b.cur_span_off)
+    let kind: TypeDefKind = b.resolve_ast_type_def(ty, stab)?
+    match kind {
+        .Type(t) => return t,
+        // Anonymous `own<R>` normalizes to `Type.Id(R)` here (and becomes `Handle.Own(R)` during link).
+        .Handle(.Own(id)) => return .Id(id),
+        _ => (),
+    }
+    let key: str = anon_type_key(kind)
+    if !key.is_empty() {
+        if b.anon_types.get_cloned_str(key) is .Some(existing) {
+            return .Id(existing)
+        }
+    }
+    let eff_stab: Stability = b.inherit_stability(kind, stab)
+    let tid: TypeId = b.alloc_type(TypeDef {
+        name: .None,
+        kind,
+        owner: .None,
+        docs: Docs.empty(),
+        stability: eff_stab,
+        span,
+        external_id: .None,
+    })
+    if !key.is_empty() {
+        b.anon_types.insert(move key, tid)
+    }
+    .Id(tid)
+}
+
+/// Compute mangled name and `FunctionKind` for a freestanding function or accessor.
+priv fn make_freestanding_kind(name: str, func: AstFunc) -> (str, FunctionKind) {
+    match func.accessor {
+        .None => (name.clone(), if func.is_async { .AsyncFreestanding } else { .Freestanding }),
+        .Some(.Getter) => ("[get]${name}", .Getter),
+        .Some(.Setter) => ("[set]${name}", .Setter),
+    }
+}
+
+/// Resolve a function declared inside a `resource` body.
+priv fn PkgBuilder.resolve_resource_func(mut b: PkgBuilder, rfunc: AstResourceFunc, res_name: AstId) -> Function fails { WitError } {
+    let res_tid: TypeId = b.resolve_type_name(res_name)?
+    match rfunc {
+        .Method(nf) => {
+            let (mname, kind): (str, FunctionKind) = match nf.func.accessor {
+                .None => ("[method]${res_name.name}.${nf.name.name}", if nf.func.is_async { .AsyncMethod(res_tid) } else { .Method(res_tid) }),
+                .Some(.Getter) => ("[method][get]${res_name.name}.${nf.name.name}", .MethodGetter(res_tid)),
+                .Some(.Setter) => ("[method][set]${res_name.name}.${nf.name.name}", .MethodSetter(res_tid)),
+            }
+            b.resolve_function(nf.docs, nf.attrs.view_of(), mname, nf.name.span, nf.func, kind)?
+        }
+        .Static(nf) => {
+            let (sname, kind): (str, FunctionKind) = match nf.func.accessor {
+                .None => ("[static]${res_name.name}.${nf.name.name}", if nf.func.is_async { .AsyncStatic(res_tid) } else { .Static(res_tid) }),
+                .Some(.Getter) => ("[static][get]${res_name.name}.${nf.name.name}", .StaticGetter(res_tid)),
+                .Some(.Setter) => ("[static][set]${res_name.name}.${nf.name.name}", .StaticSetter(res_tid)),
+            }
+            b.resolve_function(nf.docs, nf.attrs.view_of(), sname, nf.name.span, nf.func, kind)?
+        }
+        .Constructor(nf) => {
+            let cname: str = "[constructor]${res_name.name}"
+            b.resolve_function(nf.docs, nf.attrs.view_of(), cname, nf.name.span, nf.func, .Constructor(res_tid))?
+        }
+    }
+}
+
+/// Resolve a function's parameters, results, docs, and attributes.
+priv fn PkgBuilder.resolve_function(
+    mut b: PkgBuilder,
+    docs: AstDocs,
+    attrs: [AstAttribute],
+    name: str,
+    name_span: Span,
+    func: AstFunc,
+    kind: FunctionKind,
+) -> Function fails { WitError } {
+    let rdocs: Docs = normalize_docs(docs)
+    let stab: Stability = resolve_stability(attrs, b.sm, b.cur_span_off)?
+    let ext_id: Option<str> = resolve_external_id(attrs, b.sm, b.cur_span_off)?
+    let fspan: Span = shift_span(func.span, b.cur_span_off)
+
+    // Parameters: prepend implicit `self: borrow<R>` for resource methods.
+    let params: Vec<Param> = []
+    match kind {
+        .Method(rid) | .AsyncMethod(rid) | .MethodGetter(rid) | .MethodSetter(rid) => {
+            let borrow_key: str = "borrow:${rid.index}"
+            let self_tid: TypeId = match b.anon_types.get_cloned_str(borrow_key) {
+                .Some(id) => id,
+                .None => {
+                    let hstab: Stability = b.type_stability(.Id(rid))
+                    let id: TypeId = b.alloc_type(TypeDef {
+                        name: .None,
+                        kind: .Handle(.Borrow(rid)),
+                        owner: .None,
+                        docs: Docs.empty(),
+                        stability: hstab,
+                        span: fspan,
+                        external_id: .None,
+                    })
+                    b.anon_types.insert(move borrow_key, id)
+                    id
+                }
+            }
+            params.push(Param { name: "self", ty: .Id(self_tid), span: fspan })
+        }
+        _ => (),
+    }
+
+    // Accessor arity checks.
+    match kind.accessor() {
+        .Some(.Getter) => {
+            if !func.params.is_empty() {
+                fail b.sm.error_at(.ValidationError, "getters cannot have parameters", shift_span(func.params[0u64].name.span, b.cur_span_off))
+            }
+        }
+        .Some(.Setter) => {
+            if func.params.len() != 1u64 {
+                let err_span: Span = if func.params.len() > 1u64 {
+                    shift_span(func.params[1u64].name.span, b.cur_span_off)
+                } else {
+                    fspan
+                }
+                fail b.sm.error_at(.ValidationError, "setters must have exactly one parameter", err_span)
+            }
+        }
+        .None => (),
+    }
+
+    // Resolve explicit parameters and check strong uniqueness (including against `self`).
+    for p in func.params {
+        let pspan: Span = shift_span(p.name.span, b.cur_span_off)
+        for existing in params {
+            if kebab_canonical_eq(existing.name, p.name.name) {
+                fail b.sm.error_at(.DuplicateName, "param `${p.name.name}` is defined more than once", pspan)
+            }
+        }
+        let pty: Type = b.resolve_inline_type(p.ty, .Unknown)?
+        params.push(Param { name: p.name.name.clone(), ty: pty, span: pspan })
+    }
+
+    // Resolve result(s) with constructor/getter/setter rules.
+    let results: FunctionResults = match kind {
+        .Constructor(rid) => match func.results {
+            .Empty => .Anon(.Id(rid)),
+            .Anon(rty) => {
+                let rspan: Span = shift_span(rty.span(), b.cur_span_off)
+                let resolved: Type = b.resolve_inline_type(rty, .Unknown)?
+                let ok_matches: bool = match resolved {
+                    .Id(tid) => match b.types[tid.index].kind {
+                        .Result(res) => match res.ok {
+                            .Some(.Id(ok_id)) => ok_id.index == rid.index,
+                            _ => false,
+                        },
+                        _ => fail b.sm.error_at(.ValidationError, "if a constructor return type is declared it must be a `result`", rspan),
+                    },
+                    _ => fail b.sm.error_at(.ValidationError, "if a constructor return type is declared it must be a `result`", rspan),
+                }
+                if !ok_matches {
+                    fail b.sm.error_at(.ValidationError, "constructor `result` ok type must be the resource being constructed", rspan)
+                }
+                .Anon(resolved)
+            }
+            .Named(_) => fail b.sm.error_at(.ValidationError, "constructor cannot have named multi-returns", fspan),
+        },
+        .Getter | .MethodGetter(_) | .StaticGetter(_) => match func.results {
+            .Anon(rty) => .Anon(b.resolve_inline_type(rty, .Unknown)?),
+            .Empty => fail b.sm.error_at(.ValidationError, "getters must return a value", fspan),
+            .Named(_) => fail b.sm.error_at(.ValidationError, "getters must return a single value", fspan),
+        },
+        .Setter | .MethodSetter(_) | .StaticSetter(_) => match func.results {
+            .Empty => .Empty,
+            .Anon(rty) => {
+                let rspan: Span = shift_span(rty.span(), b.cur_span_off)
+                let resolved: Type = b.resolve_inline_type(rty, .Unknown)?
+                let is_ok_empty_result: bool = match resolved {
+                    .Id(tid) => match b.types[tid.index].kind {
+                        .Result(res) => res.ok.is_none(),
+                        _ => false,
+                    },
+                    _ => false,
+                }
+                if !is_ok_empty_result {
+                    fail b.sm.error_at(.ValidationError, "if a setter return type is declared it must be `result<_, E?>` with no ok type", rspan)
+                }
+                .Anon(resolved)
+            }
+            .Named(_) => fail b.sm.error_at(.ValidationError, "setters cannot have named multi-returns", fspan),
+        },
+        _ => match func.results {
+            .Empty => .Empty,
+            .Anon(rty) => .Anon(b.resolve_inline_type(rty, .Unknown)?),
+            .Named(nps) => {
+                let out: Vec<Param> = []
+                for np in nps {
+                    let nspan: Span = shift_span(np.name.span, b.cur_span_off)
+                    for existing in out {
+                        if kebab_canonical_eq(existing.name, np.name.name) {
+                            fail b.sm.error_at(.DuplicateName, "result `${np.name.name}` is defined more than once", nspan)
+                        }
+                    }
+                    let nty: Type = b.resolve_inline_type(np.ty, .Unknown)?
+                    out.push(Param { name: np.name.name.clone(), ty: nty, span: nspan })
+                }
+                .Named(out)
+            }
+        },
+    }
+
+    Function {
+        name: name.clone(),
+        kind,
+        params,
+        results,
+        docs: rdocs,
+        stability: stab,
+        span: shift_span(name_span, b.cur_span_off),
+        external_id: ext_id,
+    }
+}
+
+/// Resolve an interface body into `b.interfaces[iface_id]`.
+priv fn PkgBuilder.resolve_interface(
+    mut b: PkgBuilder,
+    iface_id: InterfaceId,
+    items: [AstInterfaceItem],
+    docs: AstDocs,
+    attrs: [AstAttribute],
+) fails { WitError } {
+    b.interfaces[iface_id.index].docs = normalize_docs(docs)
+    b.interfaces[iface_id.index].stability = resolve_stability(attrs, b.sm, b.cur_span_off)?
+
+    let uses: Vec<AstUse> = []
+    let defs: Vec<AstTypeDef> = []
+    for it in items {
+        match it {
+            .Use(u) => uses.push(u.clone()),
+            .TypeDef(d) => defs.push(d.clone()),
+            .Func(_) => (),
+        }
+    }
+
+    b.resolve_scope_types(.Interface(iface_id), uses.view_of(), defs.view_of())?
+
+    let scope: NameScope = NameScope.new()
+    for tname in b.cur_type_names {
+        let .Some(le) = b.cur_type_lookup.get_cloned_str(tname) else { continue }
+        if le.entry is .Type(tid) {
+            scope.define(tname, le.span, b.sm)?
+            b.interfaces[iface_id.index].types.insert(tname.clone(), tid)
+        }
+    }
+
+    // Resolve freestanding functions and resource methods.
+    let funcs: Vec<Function> = []
+    for it in items {
+        match it {
+            .Func(nf) => {
+                if !b.cur_type_lookup.contains_str(nf.name.name) {
+                    b.cur_type_lookup.insert(nf.name.name.clone(), LookupEntry { entry: .Func, span: shift_span(nf.name.span, b.cur_span_off) })
+                }
+                let (mname, kind): (str, FunctionKind) = make_freestanding_kind(nf.name.name, nf.func)
+                let f: Function = b.resolve_function(nf.docs, nf.attrs.view_of(), mname, nf.name.span, nf.func, kind)?
+                scope.define(f.name, shift_span(nf.name.span, b.cur_span_off), b.sm)?
+                funcs.push(move f)
+            }
+            .TypeDef(td) => {
+                if td.ty is .Resource { funcs: rfuncs, .. } {
+                    for rf in rfuncs {
+                        let f: Function = b.resolve_resource_func(rf, td.name)?
+                        scope.define(f.name, f.span, b.sm)?
+                        funcs.push(move f)
+                    }
+                }
+            }
+            .Use(_) => (),
+        }
+    }
+    scope.check_setters(b.sm)?
+
+    for f in move funcs {
+        let fname: str = f.name.clone()
+        b.interfaces[iface_id.index].functions.insert(move fname, move f)
+    }
+
+    // Save this interface's lookup table for downstream `use` resolution.
+    let saved: std.SecureMap<str, LookupEntry> = std.mem.replace(mut b.cur_type_lookup, new_str_map<LookupEntry>())
+    b.iface_lookups[iface_id.index] = move saved
+    b.cur_type_names.clear()
+}
+
+/// Resolve a world body into `b.worlds[world_id]`.
+priv fn PkgBuilder.resolve_world(mut b: PkgBuilder, world_id: WorldId, w: AstWorld) fails { WitError } {
+    b.worlds[world_id.index].docs = normalize_docs(w.docs)
+    b.worlds[world_id.index].stability = resolve_stability(w.attrs.view_of(), b.sm, b.cur_span_off)?
+
+    let uses: Vec<AstUse> = []
+    let defs: Vec<AstTypeDef> = []
+    for wi in w.items {
+        match wi {
+            .Use(u) => uses.push(u.clone()),
+            .TypeDef(d) => defs.push(d.clone()),
+            _ => (),
+        }
+    }
+
+    b.resolve_scope_types(.World(world_id), uses.view_of(), defs.view_of())?
+
+    // Record `include` directives to expand during cross-package resolution.
+    for wi in w.items {
+        if wi is .Include(inc) {
+            let stab: Stability = resolve_stability(inc.attrs.view_of(), b.sm, b.cur_span_off)?
+            let (stub, wname, wspan): (ForeignStubId, str, Span) = b.resolve_path(inc.from)?
+            let target_wid: WorldId = b.extract_world(stub, wname, wspan)?
+            let renames: Vec<IncludeName> = []
+            for rn in inc.names {
+                renames.push(IncludeName { name: rn.name.name.clone(), as_name: rn.as_name.name.clone() })
+            }
+            b.worlds[world_id.index].includes.push(WorldInclude {
+                stability: stab,
+                id: target_wid,
+                names: renames,
+                span: shift_span(inc.span, b.cur_span_off),
+            })
+        }
+    }
+
+    let import_scope: NameScope = NameScope.new()
+    let export_scope: NameScope = NameScope.new()
+
+    // World-owned types and `use`d types enter `world.imports`.
+    for tname in b.cur_type_names {
+        let .Some(le) = b.cur_type_lookup.get_cloned_str(tname) else { continue }
+        if le.entry is .Type(tid) {
+            import_scope.define(tname, le.span, b.sm)?
+            let wk: WorldKey = .Name(tname.clone())
+            let mkey: str = wk.map_key()
+            b.worlds[world_id.index].imports.insert(move mkey, WorldEntry {
+                key: wk,
+                item: .Type { id: tid, span: le.span },
+            })
+        }
+    }
+
+    let imported_ifaces: std.SecureMap<u64, bool> = new_u64_map<bool>()
+    let exported_ifaces: std.SecureMap<u64, bool> = new_u64_map<bool>()
+
+    for wi in w.items {
+        match wi {
+            .TypeDef(td) => {
+                if td.ty is .Resource { funcs: rfuncs, .. } {
+                    for rf in rfuncs {
+                        let f: Function = b.resolve_resource_func(rf, td.name)?
+                        import_scope.define(f.name, f.span, b.sm)?
+                        let wk: WorldKey = .Name(f.name.clone())
+                        let mkey: str = wk.map_key()
+                        b.worlds[world_id.index].imports.insert(move mkey, WorldEntry {
+                            key: wk,
+                            item: .Function(f),
+                        })
+                    }
+                }
+            }
+            .Import { docs, attrs, kind } => {
+                b.resolve_world_extern(world_id, true, docs, attrs.view_of(), kind, mut import_scope, mut imported_ifaces)?
+            }
+            .Export { docs, attrs, kind } => {
+                b.resolve_world_extern(world_id, false, docs, attrs.view_of(), kind, mut export_scope, mut exported_ifaces)?
+            }
+            .Use(_) | .Include(_) => (),
+        }
+    }
+
+    b.cur_type_lookup = new_str_map<LookupEntry>()
+    b.cur_type_names.clear()
+}
+
+priv fn PkgBuilder.resolve_world_extern(
+    mut b: PkgBuilder,
+    world_id: WorldId,
+    is_import: bool,
+    docs: AstDocs,
+    attrs: [AstAttribute],
+    kind: AstExternKind,
+    mut scope: NameScope,
+    mut seen_ifaces: std.SecureMap<u64, bool>,
+) fails { WitError } {
+    let desc: str = if is_import { "import" } else { "export" }
+    let kspan: Span = shift_span(kind.span(), b.cur_span_off)
+
+    let (wk, witem): (WorldKey, WorldItem) = match kind {
+        .Interface { name, items } => {
+            // Save outer world type scope while resolving inline interface.
+            let prev_lookup: std.SecureMap<str, LookupEntry> = std.mem.replace(mut b.cur_type_lookup, new_str_map<LookupEntry>())
+            let prev_names: Vec<str> = std.mem.replace(mut b.cur_type_names, [])
+            let iid: InterfaceId = b.alloc_interface(.None, shift_span(name.span, b.cur_span_off))
+            b.resolve_interface(iid, items.view_of(), docs, attrs)?
+            b.cur_type_lookup = move prev_lookup
+            b.cur_type_names = move prev_names
+            let stab: Stability = b.interfaces[iid.index].stability.clone()
+            let ext_id: Option<str> = resolve_external_id(attrs, b.sm, b.cur_span_off)?
+            (
+                .Name(name.name.clone()),
+                .Interface { id: iid, stability: stab, external_id: ext_id, docs: Docs.empty(), span: shift_span(name.span, b.cur_span_off) },
+            )
+        }
+        .Path { path } => {
+            let stab: Stability = resolve_stability(attrs, b.sm, b.cur_span_off)?
+            let ext_id: Option<str> = resolve_external_id(attrs, b.sm, b.cur_span_off)?
+            let rdocs: Docs = normalize_docs(docs)
+            let (stub, iname, ispan): (ForeignStubId, str, Span) = b.resolve_path(path)?
+            let iid: InterfaceId = b.extract_iface(stub, iname, ispan)?
+            if seen_ifaces.contains(iid.index) {
+                fail b.sm.error_at(.DuplicateName, "interface `${iname}` cannot be ${desc}ed more than once", kspan)
+            }
+            seen_ifaces.insert(iid.index, true)
+            (
+                .Interface(iid),
+                .Interface { id: iid, stability: stab, external_id: ext_id, docs: rdocs, span: ispan },
+            )
+        }
+        .NamedPath { name, path } => {
+            let stab: Stability = resolve_stability(attrs, b.sm, b.cur_span_off)?
+            let ext_id: Option<str> = resolve_external_id(attrs, b.sm, b.cur_span_off)?
+            let rdocs: Docs = normalize_docs(docs)
+            let (stub, iname, ispan): (ForeignStubId, str, Span) = b.resolve_path(path)?
+            let iid: InterfaceId = b.extract_iface(stub, iname, ispan)?
+            (
+                .Name(name.name.clone()),
+                .Interface { id: iid, stability: stab, external_id: ext_id, docs: rdocs, span: shift_span(name.span, b.cur_span_off) },
+            )
+        }
+        .Func { name, func } => {
+            let (mname, fkind): (str, FunctionKind) = make_freestanding_kind(name.name, func)
+            let f: Function = b.resolve_function(docs, attrs, mname, name.span, func, fkind)?
+            let fname: str = f.name.clone()
+            (.Name(fname), .Function(f))
+        }
+    }
+
+    if wk is .Name(n) {
+        scope.define(n, kspan, b.sm)?
+    }
+
+    let mkey: str = wk.map_key()
+    if is_import {
+        if b.worlds[world_id.index].imports.contains_str(mkey) {
+            fail b.sm.error_at(.DuplicateName, "duplicate ${desc} in world", kspan)
+        }
+        b.worlds[world_id.index].imports.insert(move mkey, WorldEntry { key: wk, item: witem })
+    } else {
+        if b.worlds[world_id.index].exports.contains_str(mkey) {
+            fail b.sm.error_at(.DuplicateName, "duplicate ${desc} in world", kspan)
+        }
+        b.worlds[world_id.index].exports.insert(move mkey, WorldEntry { key: wk, item: witem })
+    }
+}
+
+/// Finalize `PkgBuilder` into an `UnresolvedPackage`.
+priv fn PkgBuilder.finish(move b: PkgBuilder) -> UnresolvedPackage fails { WitError } {
+    let .Some((pkg_name_v, name_span)) = b.pkg_name else {
+        fail b.sm.error_at(.ValidationError, "no `package` header was found in any WIT file for this package", Span.unknown())
+    }
+    let pkg_name: PackageName = pkg_name_v.clone()
+
+    b.populate_foreign_deps()?
+    let (iface_order, world_order): (Vec<InterfaceId>, Vec<WorldId>) = b.populate_ast_items()?
+    b.populate_foreign_types()?
+
+    // Map InterfaceId / WorldId -> (file_idx, item_idx_in_doc) for topological resolution.
+    let iface_loc: std.SecureMap<u64, (u64, u64)> = new_u64_map<(u64, u64)>()
+    let world_loc: std.SecureMap<u64, (u64, u64)> = new_u64_map<(u64, u64)>()
+    let nf: u64 = b.files.len()
+    let fi: u64 = 0u64
+    while fi < nf {
+        let doc: view AstDocument = b.files[fi].0
+        let ii: u64 = 0u64
+        let ni: u64 = doc.items.len()
+        while ii < ni {
+            match doc.items[ii] {
+                .Interface(iface) => {
+                    if b.package_items.get_cloned_str(iface.name.name) is .Some(.Interface(id)) {
+                        iface_loc.insert(id.index, (fi, ii))
+                    }
+                }
+                .World(w) => {
+                    if b.package_items.get_cloned_str(w.name.name) is .Some(.World(id)) {
+                        world_loc.insert(id.index, (fi, ii))
+                    }
+                }
+                _ => (),
+            }
+            ii += 1u64
+        }
+        fi += 1u64
+    }
+
+    // Resolve interfaces in topological order.
+    for iid in iface_order {
+        let .Some((fidx, tidx)) = iface_loc.get_cloned(iid.index) else { continue }
+        b.cur_file_idx = fidx
+        b.cur_span_off = b.files[fidx].1
+        let item_clone: AstTopItem = b.files[fidx].0.items[tidx].clone()
+        if item_clone is .Interface(iface) {
+            b.resolve_interface(iid, iface.items.view_of(), iface.docs, iface.attrs.view_of())?
+        }
+    }
+
+    // Resolve worlds in topological order.
+    for wid in world_order {
+        let .Some((fidx, tidx)) = world_loc.get_cloned(wid.index) else { continue }
+        b.cur_file_idx = fidx
+        b.cur_span_off = b.files[fidx].1
+        let item_clone: AstTopItem = b.files[fidx].0.items[tidx].clone()
+        if item_clone is .World(w) {
+            b.resolve_world(wid, w)?
+        }
+    }
+
+    UnresolvedPackage {
+        name: pkg_name,
+        name_span,
+        docs: b.pkg_docs,
+        types: b.types,
+        interfaces: b.interfaces,
+        worlds: b.worlds,
+        foreign_deps: b.foreign_deps,
+        foreign_interfaces: b.foreign_interfaces,
+        foreign_worlds: b.foreign_worlds,
+        required_resource_types: b.required_resource_types,
+    }
+}
+
+/// Parse a virtual set of `(path, contents)` WIT files belonging to a package (and any top-level
+/// nested `package ns:name { ... }` blocks) into an `UnresolvedPackageGroup`.
+pub fn parse_package(files: Vec<(str, str)>) -> UnresolvedPackageGroup fails { WitError } {
+    // Sort files deterministically by virtual path name (matching upstream `SourceMap::parse`).
+    let sorted: Vec<(str, str)> = files.clone()
+    sorted.sort_by { a, b => cmp_str_lex(a.0, b.0) }
+
+    let sm: SourceMap = SourceMap.new()
+    let offsets: Vec<u64> = Vec.with_capacity<u64>(sorted.len())
+    for pair in sorted {
+        offsets.push(sm.push(pair.0, pair.1))
+    }
+
+    let main_builder: PkgBuilder = PkgBuilder.new(sm)
+    let nested_pkgs: Vec<UnresolvedPackage> = []
+
+    let i: u64 = 0u64
+    let n: u64 = sorted.len()
+    while i < n {
+        let path: str = sorted[i].0.clone()
+        let contents: str = sorted[i].1.clone()
+        let off: u64 = offsets[i]
+        let doc: AstDocument = parse_ast_named(path, contents)?
+
+        // Extract top-level nested `package ns:name { ... }` items into separate packages.
+        let kept_items: Vec<AstTopItem> = []
+        for item in move doc.items {
+            match item {
+                .Package(nested_doc) => {
+                    let nb: PkgBuilder = PkgBuilder.new(sm)
+                    nb.push_doc(move nested_doc, off)?
+                    nested_pkgs.push(PkgBuilder.finish(move nb)?)
+                }
+                other => kept_items.push(move other),
+            }
+        }
+        let main_doc: AstDocument = AstDocument {
+            file: doc.file,
+            package_id: doc.package_id,
+            items: kept_items,
+        }
+        main_builder.push_doc(move main_doc, off)?
+        i += 1u64
+    }
+
+    let main_pkg: UnresolvedPackage = PkgBuilder.finish(move main_builder)?
+    UnresolvedPackageGroup {
+        main: main_pkg,
+        nested: nested_pkgs,
+        source_map: sm,
+    }
+}
+
+priv fn cmp_str_lex(a: str, b: str) -> Ordering {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let lim: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    while i < lim {
+        let ba: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+        i += 1u64
+    }
+    if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Cross-Package Linker, Remapper, Include Expander & Final Validator
+// ---------------------------------------------------------------------------
+
+/// Remap tables for appending one `UnresolvedPackage` into `Resolve`.
+priv struct LinkMaps {
+    priv types: Vec<Option<TypeId>>,
+    priv interfaces: Vec<Option<InterfaceId>>,
+    priv worlds: Vec<Option<WorldId>>,
+    priv own_handles: std.SecureMap<u64, TypeId>,
+    priv span_off: u64,
+}
+
+priv fn LinkMaps.new(ntypes: u64, nifaces: u64, nworlds: u64, span_off: u64) -> LinkMaps {
+    LinkMaps {
+        types: Vec.filled<Option<TypeId>>(ntypes, .None),
+        interfaces: Vec.filled<Option<InterfaceId>>(nifaces, .None),
+        worlds: Vec.filled<Option<WorldId>>(nworlds, .None),
+        own_handles: new_u64_map<TypeId>(),
+        span_off,
+    }
+}
+
+priv fn LinkMaps.map_type(m: LinkMaps, id: TypeId, span: Span, sm: SourceMap) -> TypeId fails { WitError } {
+    if id.index < m.types.len() {
+        if m.types[id.index] is .Some(mapped) {
+            return mapped
+        }
+    }
+    fail sm.error_at(.ValidationError, "type depends on an unstable/disabled or unresolved type", span)
+}
+
+priv fn LinkMaps.map_iface(m: LinkMaps, id: InterfaceId, span: Span, sm: SourceMap) -> InterfaceId fails { WitError } {
+    if id.index < m.interfaces.len() {
+        if m.interfaces[id.index] is .Some(mapped) {
+            return mapped
+        }
+    }
+    fail sm.error_at(.ValidationError, "item depends on an unstable/disabled or unresolved interface", span)
+}
+
+priv fn LinkMaps.map_world(m: LinkMaps, id: WorldId, span: Span, sm: SourceMap) -> WorldId fails { WitError } {
+    if id.index < m.worlds.len() {
+        if m.worlds[id.index] is .Some(mapped) {
+            return mapped
+        }
+    }
+    fail sm.error_at(.ValidationError, "world include depends on an unstable/disabled or unresolved world", span)
+}
+
+/// Remap a `Type` into `r`, wrapping bare references to a `Resource` into an implicit `Handle.Own`.
+priv fn remap_type(mut m: LinkMaps, mut r: Resolve, ty: Type, span: Span) -> Type fails { WitError } {
+    let .Id(orig_id) = ty else { return ty }
+    let mapped_id: TypeId = m.map_type(orig_id, span, r.source_map)?
+
+    // Check if `mapped_id` points (through aliases) to a `Resource`.
+    let cur: u64 = mapped_id.index
+    let steps: u64 = 0u64
+    let is_res: bool = false
+    while steps < MAX_DEPTH && cur < r.types.len() {
+        match r.types[cur].kind {
+            .Resource => {
+                is_res = true
+                break
+            }
+            .Type(.Id(next_id)) => {
+                cur = next_id.index
+                steps += 1u64
+            }
+            _ => break,
+        }
+    }
+
+    if is_res {
+        if m.own_handles.get_cloned(mapped_id.index) is .Some(hid) {
+            return .Id(hid)
+        }
+        let hid: TypeId = TypeId { index: r.types.len() }
+        r.types.push(TypeDef {
+            name: .None,
+            kind: .Handle(.Own(mapped_id)),
+            owner: .None,
+            docs: Docs.empty(),
+            stability: .Unknown,
+            span: Span.unknown(),
+            external_id: .None,
+        })
+        m.own_handles.insert(mapped_id.index, hid)
+        return .Id(hid)
+    }
+
+    .Id(mapped_id)
+}
+
+/// Remap all type references inside a `TypeDefKind`.
+priv fn remap_typedef_kind(mut m: LinkMaps, mut r: Resolve, kind: TypeDefKind, span: Span) -> TypeDefKind fails { WitError } {
+    match kind {
+        .Record(rec) => {
+            let fields: Vec<Field> = []
+            for f in rec.fields {
+                let fspan: Span = shift_span(f.span, m.span_off)
+                let fty: Type = remap_type(mut m, mut r, f.ty, fspan)?
+                fields.push(Field { name: f.name.clone(), ty: fty, docs: f.docs.clone(), span: fspan })
+            }
+            .Record(Record { fields })
+        }
+        .Resource => .Resource,
+        .Handle(h) => match h {
+            .Own(tid) => .Handle(.Own(m.map_type(tid, span, r.source_map)?)),
+            .Borrow(tid) => .Handle(.Borrow(m.map_type(tid, span, r.source_map)?)),
+        },
+        .Flags(fl) => {
+            let flags: Vec<Flag> = []
+            for f in fl.flags {
+                flags.push(Flag { name: f.name.clone(), docs: f.docs.clone(), span: shift_span(f.span, m.span_off) })
+            }
+            .Flags(Flags { flags })
+        }
+        .Tuple(tup) => {
+            let types: Vec<Type> = []
+            for t in tup.types {
+                types.push(remap_type(mut m, mut r, t, span)?)
+            }
+            .Tuple(Tuple { types })
+        }
+        .Variant(v) => {
+            let cases: Vec<Case> = []
+            for c in v.cases {
+                let cspan: Span = shift_span(c.span, m.span_off)
+                let cty: Option<Type> = match c.ty {
+                    .Some(t) => .Some(remap_type(mut m, mut r, t, cspan)?),
+                    .None => .None,
+                }
+                cases.push(Case { name: c.name.clone(), ty: cty, docs: c.docs.clone(), span: cspan })
+            }
+            .Variant(Variant { cases })
+        }
+        .Enum(e) => {
+            let cases: Vec<EnumCase> = []
+            for c in e.cases {
+                cases.push(EnumCase { name: c.name.clone(), docs: c.docs.clone(), span: shift_span(c.span, m.span_off) })
+            }
+            .Enum(Enum { cases })
+        }
+        .Option(t) => .Option(remap_type(mut m, mut r, t, span)?),
+        .Result(res) => {
+            let ok_r: Option<Type> = match res.ok {
+                .Some(t) => .Some(remap_type(mut m, mut r, t, span)?),
+                .None => .None,
+            }
+            let err_r: Option<Type> = match res.err {
+                .Some(t) => .Some(remap_type(mut m, mut r, t, span)?),
+                .None => .None,
+            }
+            .Result(ResultType { ok: ok_r, err: err_r })
+        }
+        .List(t) => .List(remap_type(mut m, mut r, t, span)?),
+        .FixedLengthList { ty, size } => .FixedLengthList { ty: remap_type(mut m, mut r, ty, span)?, size },
+        .Map { key, value } => .Map {
+            key: remap_type(mut m, mut r, key, span)?,
+            value: remap_type(mut m, mut r, value, span)?,
+        },
+        .Future(opt) => match opt {
+            .Some(t) => .Future(.Some(remap_type(mut m, mut r, t, span)?)),
+            .None => .Future(.None),
+        },
+        .Stream(opt) => match opt {
+            .Some(t) => .Stream(.Some(remap_type(mut m, mut r, t, span)?)),
+            .None => .Stream(.None),
+        },
+        // Named type aliases (`type t1 = r;`) keep the direct `TypeId` without wrapping `Resource` in `Own`.
+        .Type(t) => match t {
+            .Id(tid) => .Type(.Id(m.map_type(tid, span, r.source_map)?)),
+            other => .Type(other),
+        },
+        .Unknown => fail r.source_map.error_at(.ValidationError, "unresolved foreign type placeholder", span),
+    }
+}
+
+priv fn remap_func_kind(m: LinkMaps, fk: FunctionKind, span: Span, sm: SourceMap) -> FunctionKind fails { WitError } {
+    match fk {
+        .Freestanding => .Freestanding,
+        .AsyncFreestanding => .AsyncFreestanding,
+        .Getter => .Getter,
+        .Setter => .Setter,
+        .Method(id) => .Method(m.map_type(id, span, sm)?),
+        .AsyncMethod(id) => .AsyncMethod(m.map_type(id, span, sm)?),
+        .MethodGetter(id) => .MethodGetter(m.map_type(id, span, sm)?),
+        .MethodSetter(id) => .MethodSetter(m.map_type(id, span, sm)?),
+        .Static(id) => .Static(m.map_type(id, span, sm)?),
+        .AsyncStatic(id) => .AsyncStatic(m.map_type(id, span, sm)?),
+        .StaticGetter(id) => .StaticGetter(m.map_type(id, span, sm)?),
+        .StaticSetter(id) => .StaticSetter(m.map_type(id, span, sm)?),
+        .Constructor(id) => .Constructor(m.map_type(id, span, sm)?),
+    }
+}
+
+priv fn remap_function(mut m: LinkMaps, mut r: Resolve, f: Function) -> Function fails { WitError } {
+    let fspan: Span = shift_span(f.span, m.span_off)
+    let kind: FunctionKind = remap_func_kind(m, f.kind, fspan, r.source_map)?
+    let params: Vec<Param> = []
+    for p in f.params {
+        let pspan: Span = shift_span(p.span, m.span_off)
+        let pty: Type = remap_type(mut m, mut r, p.ty, pspan)?
+        params.push(Param { name: p.name.clone(), ty: pty, span: pspan })
+    }
+    let results: FunctionResults = match f.results {
+        .Empty => .Empty,
+        .Anon(t) => .Anon(remap_type(mut m, mut r, t, fspan)?),
+        .Named(nps) => {
+            let out: Vec<Param> = []
+            for np in nps {
+                let nspan: Span = shift_span(np.span, m.span_off)
+                let nty: Type = remap_type(mut m, mut r, np.ty, nspan)?
+                out.push(Param { name: np.name.clone(), ty: nty, span: nspan })
+            }
+            .Named(out)
+        }
+    }
+    Function {
+        name: f.name.clone(),
+        kind,
+        params,
+        results,
+        docs: f.docs.clone(),
+        stability: f.stability.clone(),
+        span: fspan,
+        external_id: f.external_id.clone(),
+    }
+}
+
+/// Check if a resolved `Type` transitively contains any `Handle.Borrow(_)`.
+priv fn type_contains_borrow(r: Resolve, ty: Type, mut cache: Vec<u8>) -> bool {
+    let .Id(id) = ty else { return false }
+    if id.index >= r.types.len() { return false }
+    // cache: 0 = unknown, 1 = false, 2 = true
+    if id.index < cache.len() && cache[id.index] != 0u8 {
+        return cache[id.index] == 2u8
+    }
+    let need: u64 = id.index + 1u64
+    if need > cache.len() {
+        cache.resize_u8(need, 0u8)
+    }
+    // Temporarily mark false to guarantee termination.
+    cache[id.index] = 1u8
+    let res: bool = match r.types[id.index].kind {
+        .Handle(.Borrow(_)) => true,
+        .Handle(.Own(_)) | .Resource | .Flags(_) | .Enum(_) | .Unknown => false,
+        .Type(t) | .List(t) | .FixedLengthList { ty: t, .. } | .Option(t) => type_contains_borrow(r, t, mut cache),
+        .Map { key, value } => type_contains_borrow(r, key, mut cache) || type_contains_borrow(r, value, mut cache),
+        .Future(opt) | .Stream(opt) => match opt {
+            .Some(t) => type_contains_borrow(r, t, mut cache),
+            .None => false,
+        },
+        .Result(res_t) => {
+            let a: bool = match res_t.ok { .Some(t) => type_contains_borrow(r, t, mut cache), .None => false }
+            let b: bool = match res_t.err { .Some(t) => type_contains_borrow(r, t, mut cache), .None => false }
+            a || b
+        }
+        .Tuple(tup) => for t in tup.types {
+            if type_contains_borrow(r, t, mut cache) { break true }
+        } else {
+            false
+        },
+        .Record(rec) => for f in rec.fields {
+            if type_contains_borrow(r, f.ty, mut cache) { break true }
+        } else {
+            false
+        },
+        .Variant(v) => for c in v.cases {
+            if c.ty is .Some(t) {
+                if type_contains_borrow(r, t, mut cache) { break true }
+            }
+        } else {
+            false
+        },
+    }
+    cache[id.index] = if res { 2u8 } else { 1u8 }
+    res
+}
+
+/// Validate that a function's return type(s) do not contain any `borrow<R>` handle.
+priv fn check_function_return_borrows(r: Resolve, f: Function, mut cache: Vec<u8>) fails { WitError } {
+    for rty in f.results.types() {
+        if type_contains_borrow(r, rty, mut cache) {
+            fail r.source_map.error_at(.ValidationError, "function `${f.name}` cannot return a type containing `borrow<T>`", f.span)
+        }
+    }
+}
+
+/// Verify that no newly added type in `r.types[first_new..]` has nesting depth >= `MAX_DEPTH` (64).
+priv fn check_resolved_type_depth(r: Resolve, first_new: u64) fails { WitError } {
+    let n: u64 = r.types.len()
+    let depths: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let i: u64 = 0u64
+    while i < n {
+        let d: u64 = max_child_depth(r.types[i].kind, depths.view_of(), i) + 1u64
+        if i >= first_new && d >= MAX_DEPTH {
+            let msg: str = match r.types[i].name {
+                .Some(tname) => "type `${tname}` nesting depth exceeds limit (64)",
+                .None => "type nesting depth exceeds limit (64)",
+            }
+            fail r.source_map.error_at(.DepthLimitExceeded, msg, r.types[i].span)
+        }
+        depths[i] = d
+        i += 1u64
+    }
+}
+
+priv fn child_depth(ty: Type, depths: [u64], cur_idx: u64) -> u64 {
+    match ty {
+        .Id(id) => if id.index < cur_idx { depths[id.index] } else { 0u64 },
+        _ => 0u64,
+    }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn max_child_depth(kind: TypeDefKind, depths: [u64], cur_idx: u64) -> u64 {
+    match kind {
+        .Resource | .Flags(_) | .Enum(_) | .Unknown => 0u64,
+        .Handle(.Own(id)) | .Handle(.Borrow(id)) => if id.index < cur_idx { depths[id.index] } else { 0u64 },
+        .Type(t) | .List(t) | .FixedLengthList { ty: t, .. } | .Option(t) => child_depth(t, depths, cur_idx),
+        .Map { key, value } => max_u64(child_depth(key, depths, cur_idx), child_depth(value, depths, cur_idx)),
+        .Future(opt) | .Stream(opt) => match opt {
+            .Some(t) => child_depth(t, depths, cur_idx),
+            .None => 0u64,
+        },
+        .Result(res) => {
+            let a: u64 = match res.ok { .Some(t) => child_depth(t, depths, cur_idx), .None => 0u64 }
+            let b: u64 = match res.err { .Some(t) => child_depth(t, depths, cur_idx), .None => 0u64 }
+            max_u64(a, b)
+        }
+        .Tuple(tup) => {
+            let m: u64 = 0u64
+            for t in tup.types { m = max_u64(m, child_depth(t, depths, cur_idx)) }
+            m
+        }
+        .Record(rec) => {
+            let m: u64 = 0u64
+            for f in rec.fields { m = max_u64(m, child_depth(f.ty, depths, cur_idx)) }
+            m
+        }
+        .Variant(v) => {
+            let m: u64 = 0u64
+            for c in v.cases {
+                if c.ty is .Some(t) { m = max_u64(m, child_depth(t, depths, cur_idx)) }
+            }
+            m
+        }
+    }
+}
+
+/// Apply an `include ... with { old as new }` rename to a world item name (handling `[method]`, `[static]`, `[constructor]`, `[get]`, `[set]` prefixes).
+priv fn apply_include_rename(orig: str, inc: IncludeName) -> Option<str> {
+    let n: u64 = orig.len()
+    let prefix_len: u64 = 0u64
+    while prefix_len < n && orig.byte(prefix_len) == '[' {
+        let close: u64 = orig.find_from("]", prefix_len) ?? n
+        if close >= n { return .None }
+        prefix_len = close + 1u64
+    }
+    let prefix: view str = orig[0u64..prefix_len]
+    let rest: view str = orig[prefix_len..n]
+    let dot_opt: Option<u64> = try { .Some(rest.find(".")?) } catch { std.NotFound {} => .None }
+    match dot_opt {
+        .Some(dot) => {
+            let res_part: view str = rest[0u64..dot]
+            let func_part: view str = rest[(dot + 1u64)..rest.len()]
+            if res_part == inc.name {
+                .Some("${prefix}${inc.as_name}.${func_part}")
+            } else {
+                .None
+            }
+        }
+        .None => {
+            if rest == inc.name {
+                .Some("${prefix}${inc.as_name}")
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Expand all pending `world.includes` on `world_id` in `r`, then validate world strong uniqueness and setter pairing.
+priv fn expand_world_includes(mut r: Resolve, world_id: WorldId, pkg_id: PackageId) fails { WitError } {
+    let includes: Vec<WorldInclude> = std.mem.replace(mut r.worlds[world_id.index].includes, [])
+    for inc in includes {
+        if !r.is_stability_enabled(inc.stability) {
+            continue
+        }
+        let src_wid: WorldId = inc.id
+        if src_wid.index >= r.worlds.len() {
+            fail r.source_map.error_at(.ItemNotFound, "included world does not exist", inc.span)
+        }
+
+        // Snapshot included world's imports and exports.
+        let inc_imports: Vec<WorldEntry> = r.worlds[src_wid.index].imports.values()
+        let inc_exports: Vec<WorldEntry> = r.worlds[src_wid.index].exports.values()
+
+        // Verify every `with { old as new }` entry matches at least one kebab-name in the included world.
+        let matched: Vec<bool> = Vec.filled<bool>(inc.names.len(), false)
+        for entry in inc_imports {
+            if entry.key is .Name(n) {
+                let ri: u64 = 0u64
+                while ri < inc.names.len() {
+                    if apply_include_rename(n, inc.names[ri]).is_some() {
+                        matched[ri] = true
+                    }
+                    ri += 1u64
+                }
+            }
+        }
+        for entry in inc_exports {
+            if entry.key is .Name(n) {
+                let ri: u64 = 0u64
+                while ri < inc.names.len() {
+                    if apply_include_rename(n, inc.names[ri]).is_some() {
+                        matched[ri] = true
+                    }
+                    ri += 1u64
+                }
+            }
+        }
+        let mi: u64 = 0u64
+        while mi < matched.len() {
+            if !matched[mi] {
+                let missing: view str = inc.names[mi].name
+                fail r.source_map.error_at(.ValidationError, "no import or export kebab-name `${missing}` in included world", inc.span)
+            }
+            mi += 1u64
+        }
+
+        // Merge imports from included world into target world.
+        let type_clones: std.SecureMap<u64, TypeId> = new_u64_map<TypeId>()
+        for entry in inc_imports {
+            merge_included_entry(mut r, world_id, src_wid, pkg_id, true, entry, inc.names.view_of(), inc.span, mut type_clones)?
+        }
+        for entry in inc_exports {
+            merge_included_entry(mut r, world_id, src_wid, pkg_id, false, entry, inc.names.view_of(), inc.span, mut type_clones)?
+        }
+    }
+
+    // Validate strong uniqueness and setter-has-getter on both imports and exports.
+    let imp_scope: NameScope = NameScope.new()
+    for entry in r.worlds[world_id.index].imports.values_view() {
+        if entry.key is .Name(n) {
+            imp_scope.define(n, entry.item.span(), r.source_map)?
+        }
+    }
+    imp_scope.check_setters(r.source_map)?
+
+    let exp_scope: NameScope = NameScope.new()
+    for entry in r.worlds[world_id.index].exports.values_view() {
+        if entry.key is .Name(n) {
+            exp_scope.define(n, entry.item.span(), r.source_map)?
+        }
+    }
+    exp_scope.check_setters(r.source_map)?
+}
+
+priv fn merge_included_entry(
+    mut r: Resolve,
+    dst_wid: WorldId,
+    src_wid: WorldId,
+    pkg_id: PackageId,
+    is_import: bool,
+    entry: WorldEntry,
+    renames: [IncludeName],
+    inc_span: Span,
+    mut type_clones: std.SecureMap<u64, TypeId>,
+) fails { WitError } {
+    let desc: str = if is_import { "import" } else { "export" }
+    match entry.key {
+        .Interface(iid) => {
+            let mkey: str = entry.key.map_key()
+            if is_import {
+                if !r.worlds[dst_wid.index].imports.contains_str(mkey) {
+                    r.worlds[dst_wid.index].imports.insert(move mkey, entry.clone())
+                }
+            } else {
+                if !r.worlds[dst_wid.index].exports.contains_str(mkey) {
+                    r.worlds[dst_wid.index].exports.insert(move mkey, entry.clone())
+                }
+            }
+        }
+        .Name(orig_name) => {
+            let new_name: str = orig_name.clone()
+            for rn in renames {
+                if apply_include_rename(orig_name, rn) is .Some(renamed) {
+                    new_name = move renamed
+                    break
+                }
+            }
+            let new_item: WorldItem = match entry.item {
+                .Function(f) => {
+                    let nf: Function = clone_function_for_include(mut r, src_wid, dst_wid, f, new_name, mut type_clones)
+                    .Function(nf)
+                }
+                .Type { id, span } => {
+                    let cloned_tid: TypeId = clone_world_type(mut r, src_wid, dst_wid, id, .Some(new_name.clone()), mut type_clones)
+                    .Type { id: cloned_tid, span }
+                }
+                .Interface { id, stability, external_id, docs, span } => {
+                    // Clone inline interfaces (unnamed) so target world owns its copy.
+                    let target_iid: InterfaceId = if r.interfaces[id.index].name.is_none() {
+                        clone_inline_interface(mut r, id, pkg_id)
+                    } else {
+                        id
+                    }
+                    .Interface { id: target_iid, stability: stability.clone(), external_id: external_id.clone(), docs: docs.clone(), span }
+                }
+            }
+            let wk: WorldKey = .Name(new_name.clone())
+            let mkey: str = wk.map_key()
+            if is_import {
+                if r.worlds[dst_wid.index].imports.contains_str(mkey) {
+                    fail r.source_map.error_at(.DuplicateName, "${desc} `${new_name}` from `include` conflicts with existing ${desc}", inc_span)
+                }
+                r.worlds[dst_wid.index].imports.insert(move mkey, WorldEntry { key: wk, item: new_item })
+            } else {
+                if r.worlds[dst_wid.index].exports.contains_str(mkey) {
+                    fail r.source_map.error_at(.DuplicateName, "${desc} `${new_name}` from `include` conflicts with existing ${desc}", inc_span)
+                }
+                r.worlds[dst_wid.index].exports.insert(move mkey, WorldEntry { key: wk, item: new_item })
+            }
+        }
+    }
+}
+
+priv fn clone_world_type(
+    mut r: Resolve,
+    src_wid: WorldId,
+    dst_wid: WorldId,
+    tid: TypeId,
+    new_name: Option<str>,
+    mut clones: std.SecureMap<u64, TypeId>,
+) -> TypeId {
+    if clones.get_cloned(tid.index) is .Some(existing) {
+        return existing
+    }
+    let td: TypeDef = r.types[tid.index].clone()
+    let owned_by_src: bool = match td.owner {
+        .World(w) => w.index == src_wid.index,
+        _ => false,
+    }
+    if !owned_by_src && new_name.is_none() {
+        return tid
+    }
+    let final_name: Option<str> = match new_name {
+        .Some(n) => .Some(n.clone()),
+        .None => td.name.clone(),
+    }
+    let new_tid: TypeId = TypeId { index: r.types.len() }
+    clones.insert(tid.index, new_tid)
+    r.types.push(TypeDef {
+        name: final_name,
+        kind: td.kind,
+        owner: .World(dst_wid),
+        docs: td.docs,
+        stability: td.stability,
+        span: td.span,
+        external_id: td.external_id,
+    })
+    new_tid
+}
+
+priv fn clone_function_for_include(
+    mut r: Resolve,
+    src_wid: WorldId,
+    dst_wid: WorldId,
+    f: Function,
+    new_name: str,
+    mut clones: std.SecureMap<u64, TypeId>,
+) -> Function {
+    let kind: FunctionKind = match f.kind {
+        .Method(id) => .Method(clone_world_type(mut r, src_wid, dst_wid, id, .None, mut clones)),
+        .AsyncMethod(id) => .AsyncMethod(clone_world_type(mut r, src_wid, dst_wid, id, .None, mut clones)),
+        .MethodGetter(id) => .MethodGetter(clone_world_type(mut r, src_wid, dst_wid, id, .None, mut clones)),
+        .MethodSetter(id) => .MethodSetter(clone_world_type(mut r, src_wid, dst_wid, id, .None, mut clones)),
+        .Static(id) => .Static(clone_world_type(mut r, src_wid, dst_wid, id, .None, mut clones)),
+        .AsyncStatic(id) => .AsyncStatic(clone_world_type(mut r, src_wid, dst_wid, id, .None, mut clones)),
+        .StaticGetter(id) => .StaticGetter(clone_world_type(mut r, src_wid, dst_wid, id, .None, mut clones)),
+        .StaticSetter(id) => .StaticSetter(clone_world_type(mut r, src_wid, dst_wid, id, .None, mut clones)),
+        .Constructor(id) => .Constructor(clone_world_type(mut r, src_wid, dst_wid, id, .None, mut clones)),
+        other => other,
+    }
+    Function {
+        name: new_name.clone(),
+        kind,
+        params: f.params.clone(),
+        results: f.results.clone(),
+        docs: f.docs.clone(),
+        stability: f.stability.clone(),
+        span: f.span,
+        external_id: f.external_id.clone(),
+    }
+}
+
+priv fn clone_inline_interface(mut r: Resolve, src_iid: InterfaceId, pkg_id: PackageId) -> InterfaceId {
+    let src: view Interface = r.interfaces[src_iid.index]
+    let new_iface: Interface = Interface.empty(.None, src.span)
+    new_iface.docs = src.docs.clone()
+    new_iface.stability = src.stability.clone()
+    new_iface.package = .Some(pkg_id)
+    let tkeys: [str] = src.types.keys_view()
+    let tvals: [TypeId] = src.types.values_view()
+    let i: u64 = 0u64
+    while i < tkeys.len() {
+        new_iface.types.insert(tkeys[i].clone(), tvals[i])
+        i += 1u64
+    }
+    let fkeys: [str] = src.functions.keys_view()
+    let fvals: [Function] = src.functions.values_view()
+    let j: u64 = 0u64
+    while j < fkeys.len() {
+        new_iface.functions.insert(fkeys[j].clone(), fvals[j].clone())
+        j += 1u64
+    }
+    let nid: InterfaceId = InterfaceId { index: r.interfaces.len() }
+    r.interfaces.push(move new_iface)
+    nid
+}
+
+/// Core linker: push one `UnresolvedPackage` into `Resolve` with span offset `span_off`.
+priv fn Resolve.push_package_with_offset(mut r: Resolve, move pkg: UnresolvedPackage, span_off: u64) -> PackageId fails { WitError } {
+    let pkg_key: str = pkg.name.format()
+    let pkg_span: Span = shift_span(pkg.name_span, span_off)
+    if r.package_names.contains_str(pkg_key) {
+        fail r.source_map.error_at(.DuplicateName, "duplicate package `${pkg_key}`", pkg_span)
+    }
+
+    let first_new_type: u64 = r.types.len()
+    let m: LinkMaps = LinkMaps.new(pkg.types.len(), pkg.interfaces.len(), pkg.worlds.len(), span_off)
+
+    // 1. Link foreign dependencies against already-resolved packages in `r`.
+    for dep in pkg.foreign_deps {
+        // Check if at least one reference to this foreign dep is enabled by feature gates.
+        let any_enabled: bool = for st in dep.stabilities {
+            if r.is_stability_enabled(st) { break true }
+        } else {
+            false
+        }
+        if !any_enabled {
+            continue
+        }
+
+        let dep_span: Span = shift_span(dep.span, span_off)
+        let .Some(target_pid) = r.package_names.get_cloned_str(dep.pkg_key) else {
+            fail r.source_map.error_at(.ItemNotFound, "package `${dep.pkg_key}` not found", dep_span)
+        }
+        match dep.stub_id {
+            .Interface(stub_iid) => {
+                let .Some(real_iid) = r.packages[target_pid.index].interfaces.get_cloned_str(dep.item_name) else {
+                    fail r.source_map.error_at(.ItemNotFound, "interface `${dep.item_name}` not found in package `${dep.pkg_key}`", dep_span)
+                }
+                m.interfaces[stub_iid.index] = .Some(real_iid)
+
+                // Link all `Unknown` stub types on `stub_iid` to real types on `real_iid`.
+                let stub_iface: view Interface = pkg.interfaces[stub_iid.index]
+                let tkeys: [str] = stub_iface.types.keys_view()
+                let tvals: [TypeId] = stub_iface.types.values_view()
+                let ti: u64 = 0u64
+                while ti < tkeys.len() {
+                    let tname: view str = tkeys[ti]
+                    let stub_tid: TypeId = tvals[ti]
+                    if !r.is_stability_enabled(pkg.types[stub_tid.index].stability) {
+                        ti += 1u64
+                        continue
+                    }
+                    let .Some(real_tid) = r.interfaces[real_iid.index].types.get_cloned_str(tname) else {
+                        let tspan: Span = shift_span(pkg.types[stub_tid.index].span, span_off)
+                        fail r.source_map.error_at(.ItemNotFound, "type `${tname}` not found in interface `${dep.pkg_key}/${dep.item_name}`", tspan)
+                    }
+                    m.types[stub_tid.index] = .Some(real_tid)
+                    ti += 1u64
+                }
+            }
+            .World(stub_wid) => {
+                let .Some(real_wid) = r.packages[target_pid.index].worlds.get_cloned_str(dep.item_name) else {
+                    fail r.source_map.error_at(.ItemNotFound, "world `${dep.item_name}` not found in package `${dep.pkg_key}`", dep_span)
+                }
+                m.worlds[stub_wid.index] = .Some(real_wid)
+            }
+        }
+    }
+
+    // 2. Verify every foreign type used inside `own<T>` / `borrow<T>` actually resolves to a `Resource`.
+    for req in pkg.required_resource_types {
+        let stub_tid: TypeId = req.0
+        let req_span: Span = shift_span(req.1, span_off)
+        let .Some(real_tid) = m.types[stub_tid.index] else { continue }
+        let cur: u64 = real_tid.index
+        let steps: u64 = 0u64
+        let is_res: bool = false
+        while steps < MAX_DEPTH && cur < r.types.len() {
+            match r.types[cur].kind {
+                .Resource => {
+                    is_res = true
+                    break
+                }
+                .Type(.Id(next_id)) => {
+                    cur = next_id.index
+                    steps += 1u64
+                }
+                _ => break,
+            }
+        }
+        if !is_res {
+            let tname: str = r.types[real_tid.index].name ?? "<type>"
+            fail r.source_map.error_at(.ValidationError, "type `${tname}` used in a handle must be a resource", req_span)
+        }
+    }
+
+    let pkg_id: PackageId = PackageId { index: r.packages.len() }
+    let pkg_ifaces: std.SecureMap<str, InterfaceId> = new_str_map<InterfaceId>()
+    let pkg_worlds: std.SecureMap<str, WorldId> = new_str_map<WorldId>()
+
+    // 3. Pre-allocate non-foreign, stability-enabled interfaces and worlds so `TypeOwner` can map immediately.
+    let ii: u64 = 0u64
+    while ii < pkg.interfaces.len() {
+        if !pkg.foreign_interfaces.contains(ii) && r.is_stability_enabled(pkg.interfaces[ii].stability) {
+            let new_iid: InterfaceId = InterfaceId { index: r.interfaces.len() }
+            m.interfaces[ii] = .Some(new_iid)
+            let iface_span: Span = shift_span(pkg.interfaces[ii].span, span_off)
+            let iface_stub: Interface = Interface.empty(pkg.interfaces[ii].name.clone(), iface_span)
+            iface_stub.docs = pkg.interfaces[ii].docs.clone()
+            iface_stub.stability = pkg.interfaces[ii].stability.clone()
+            iface_stub.package = .Some(pkg_id)
+            r.interfaces.push(move iface_stub)
+            if pkg.interfaces[ii].name is .Some(iname) {
+                pkg_ifaces.insert(iname.clone(), new_iid)
+            }
+        }
+        ii += 1u64
+    }
+
+    let wi: u64 = 0u64
+    while wi < pkg.worlds.len() {
+        if !pkg.foreign_worlds.contains(wi) && r.is_stability_enabled(pkg.worlds[wi].stability) {
+            let new_wid: WorldId = WorldId { index: r.worlds.len() }
+            m.worlds[wi] = .Some(new_wid)
+            let w_span: Span = shift_span(pkg.worlds[wi].span, span_off)
+            let w_stub: World = World.empty(pkg.worlds[wi].name, w_span)
+            w_stub.docs = pkg.worlds[wi].docs.clone()
+            w_stub.stability = pkg.worlds[wi].stability.clone()
+            w_stub.package = .Some(pkg_id)
+            r.worlds.push(move w_stub)
+            pkg_worlds.insert(pkg.worlds[wi].name.clone(), new_wid)
+        }
+        wi += 1u64
+    }
+
+    // 4. Remap and insert non-foreign, stability-enabled types in topological order.
+    let ti: u64 = 0u64
+    while ti < pkg.types.len() {
+        if m.types[ti].is_some() {
+            // Already mapped as foreign stub type.
+            ti += 1u64
+            continue
+        }
+        let td: TypeDef = pkg.types[ti].clone()
+        if td.kind is .Unknown {
+            // Disabled foreign stub type.
+            ti += 1u64
+            continue
+        }
+        if !r.is_stability_enabled(td.stability) {
+            ti += 1u64
+            continue
+        }
+        // Skip types owned by a disabled interface or world.
+        let owner_enabled: bool = match td.owner {
+            .Interface(oid) => m.interfaces[oid.index].is_some(),
+            .World(oid) => m.worlds[oid.index].is_some(),
+            .None => true,
+        }
+        if !owner_enabled {
+            ti += 1u64
+            continue
+        }
+        let tspan: Span = shift_span(td.span, span_off)
+        let new_owner: TypeOwner = match td.owner {
+            .Interface(oid) => .Interface(m.map_iface(oid, tspan, r.source_map)?),
+            .World(oid) => .World(m.map_world(oid, tspan, r.source_map)?),
+            .None => .None,
+        }
+        let new_kind: TypeDefKind = remap_typedef_kind(mut m, mut r, td.kind, tspan)?
+        let new_tid: TypeId = TypeId { index: r.types.len() }
+        m.types[ti] = .Some(new_tid)
+        r.types.push(TypeDef {
+            name: td.name,
+            kind: new_kind,
+            owner: new_owner,
+            docs: td.docs,
+            stability: td.stability,
+            span: tspan,
+            external_id: td.external_id,
+        })
+        ti += 1u64
+    }
+
+    // 5. Populate remapped interface types & functions, checking return-borrow rules.
+    let borrow_cache: Vec<u8> = []
+    ii = 0u64
+    while ii < pkg.interfaces.len() {
+        if pkg.foreign_interfaces.contains(ii) {
+            ii += 1u64
+            continue
+        }
+        let .Some(new_iid) = m.interfaces[ii] else {
+            ii += 1u64
+            continue
+        }
+        let old_iface: view Interface = pkg.interfaces[ii]
+        let tkeys: [str] = old_iface.types.keys_view()
+        let tvals: [TypeId] = old_iface.types.values_view()
+        let k: u64 = 0u64
+        while k < tkeys.len() {
+            let old_tid: TypeId = tvals[k]
+            if m.types[old_tid.index] is .Some(new_tid) {
+                r.interfaces[new_iid.index].types.insert(tkeys[k].clone(), new_tid)
+            }
+            k += 1u64
+        }
+
+        let fvals: [Function] = old_iface.functions.values_view()
+        let fk: u64 = 0u64
+        while fk < fvals.len() {
+            let orig_f: Function = fvals[fk].clone()
+            if !r.is_stability_enabled(orig_f.stability) {
+                fk += 1u64
+                continue
+            }
+            // If function belongs to a disabled resource, skip it.
+            if orig_f.kind.resource() is .Some(rid) {
+                if m.types[rid.index].is_none() {
+                    fk += 1u64
+                    continue
+                }
+            }
+            let rf: Function = remap_function(mut m, mut r, orig_f)?
+            check_function_return_borrows(r, rf, mut borrow_cache)?
+            let fname: str = rf.name.clone()
+            r.interfaces[new_iid.index].functions.insert(move fname, move rf)
+            fk += 1u64
+        }
+        ii += 1u64
+    }
+
+    // 6. Populate remapped world imports, exports, and pending includes.
+    let new_world_ids: Vec<WorldId> = []
+    wi = 0u64
+    while wi < pkg.worlds.len() {
+        if pkg.foreign_worlds.contains(wi) {
+            wi += 1u64
+            continue
+        }
+        let .Some(new_wid) = m.worlds[wi] else {
+            wi += 1u64
+            continue
+        }
+        new_world_ids.push(new_wid)
+        let old_w: view World = pkg.worlds[wi]
+
+        for entry in old_w.imports.values_view() {
+            remap_world_entry(mut m, mut r, new_wid, true, entry, mut borrow_cache)?
+        }
+        for entry in old_w.exports.values_view() {
+            remap_world_entry(mut m, mut r, new_wid, false, entry, mut borrow_cache)?
+        }
+        for inc in old_w.includes {
+            if !r.is_stability_enabled(inc.stability) {
+                continue
+            }
+            let ispan: Span = shift_span(inc.span, span_off)
+            let mapped_wid: WorldId = m.map_world(inc.id, ispan, r.source_map)?
+            r.worlds[new_wid.index].includes.push(WorldInclude {
+                stability: inc.stability.clone(),
+                id: mapped_wid,
+                names: inc.names.clone(),
+                span: ispan,
+            })
+        }
+        wi += 1u64
+    }
+
+    // 7. Check resolved type nesting depth (< MAX_DEPTH = 64).
+    check_resolved_type_depth(r, first_new_type)?
+
+    // 8. Expand world `include` directives (in topological world order).
+    for nwid in new_world_ids {
+        expand_world_includes(mut r, nwid, pkg_id)?
+    }
+
+    // 9. Register finalized package in `Resolve`.
+    r.packages.push(Package {
+        name: pkg.name,
+        docs: pkg.docs,
+        interfaces: pkg_ifaces,
+        worlds: pkg_worlds,
+    })
+    r.package_names.insert(move pkg_key, pkg_id)
+    pkg_id
+}
+
+priv fn remap_world_entry(
+    mut m: LinkMaps,
+    mut r: Resolve,
+    wid: WorldId,
+    is_import: bool,
+    entry: WorldEntry,
+    mut borrow_cache: Vec<u8>,
+) fails { WitError } {
+    let new_item: WorldItem = match entry.item {
+        .Interface { id, stability, external_id, docs, span } => {
+            if !r.is_stability_enabled(stability) { return }
+            let ispan: Span = shift_span(span, m.span_off)
+            let mapped_iid: InterfaceId = m.map_iface(id, ispan, r.source_map)?
+            .Interface { id: mapped_iid, stability: stability.clone(), external_id: external_id.clone(), docs: docs.clone(), span: ispan }
+        }
+        .Function(f) => {
+            if !r.is_stability_enabled(f.stability) { return }
+            if f.kind.resource() is .Some(rid) {
+                if m.types[rid.index].is_none() { return }
+            }
+            let rf: Function = remap_function(mut m, mut r, f)?
+            check_function_return_borrows(r, rf, mut borrow_cache)?
+            .Function(rf)
+        }
+        .Type { id, span } => {
+            let .Some(mapped_tid) = m.types[id.index] else { return }
+            .Type { id: mapped_tid, span: shift_span(span, m.span_off) }
+        }
+    }
+
+    let new_key: WorldKey = match entry.key {
+        .Name(n) => .Name(n.clone()),
+        .Interface(iid) => {
+            let mapped_iid: InterfaceId = m.map_iface(iid, new_item.span(), r.source_map)?
+            .Interface(mapped_iid)
+        }
+    }
+    let mkey: str = new_key.map_key()
+    if is_import {
+        r.worlds[wid.index].imports.insert(move mkey, WorldEntry { key: new_key, item: new_item })
+    } else {
+        r.worlds[wid.index].exports.insert(move mkey, WorldEntry { key: new_key, item: new_item })
+    }
+}
+
+/// Push a single pre-parsed `UnresolvedPackage` into `r` (its dependencies must already be in `r`).
+pub fn Resolve.push_package(mut r: Resolve, move pkg: UnresolvedPackage) -> PackageId fails { WitError } {
+    r.push_package_with_offset(move pkg, 0u64)?
+}
+
+/// Push an `UnresolvedPackageGroup` (its nested packages and main package, topologically sorted)
+/// into `r`, returning the `PackageId` of `group.main`.
+pub fn Resolve.push_group(mut r: Resolve, move group: UnresolvedPackageGroup) -> PackageId fails { WitError } {
+    let span_off: u64 = r.source_map.append(group.source_map)
+    let main_key: str = group.main.name.format()
+
+    // Collect all packages (nested + main) and check for duplicate package names within the group.
+    let all_pkgs: Vec<UnresolvedPackage> = []
+    for np in move group.nested {
+        all_pkgs.push(move np)
+    }
+    all_pkgs.push(move group.main)
+
+    let npkgs: u64 = all_pkgs.len()
+    let pkg_names: Vec<str> = Vec.with_capacity<str>(npkgs)
+    let seen_pkg: std.SecureMap<str, u64> = new_str_map<u64>()
+    let i: u64 = 0u64
+    while i < npkgs {
+        let pkey: str = all_pkgs[i].name.format()
+        if seen_pkg.contains_str(pkey) {
+            let pspan: Span = shift_span(all_pkgs[i].name_span, span_off)
+            fail r.source_map.error_at(.DuplicateName, "duplicate package `${pkey}`", pspan)
+        }
+        seen_pkg.insert(pkey.clone(), i)
+        pkg_names.push(move pkey)
+        i += 1u64
+    }
+
+    // Build intra-group dependency edges for topological sorting (external deps already in `r` are satisfied).
+    let edges: Vec<Vec<TopoEdge>> = Vec.with_capacity<Vec<TopoEdge>>(npkgs)
+    i = 0u64
+    while i < npkgs {
+        let deps: Vec<TopoEdge> = []
+        let added: std.SecureMap<str, bool> = new_str_map<bool>()
+        for fd in all_pkgs[i].foreign_deps {
+            if seen_pkg.contains_str(fd.pkg_key) && !added.contains_str(fd.pkg_key) {
+                added.insert(fd.pkg_key.clone(), true)
+                deps.push(TopoEdge { target: fd.pkg_key.clone(), span: shift_span(fd.span, span_off) })
+            }
+        }
+        edges.push(move deps)
+        i += 1u64
+    }
+
+    let order: Vec<u64> = toposort_nodes("package", pkg_names.view_of(), edges.view_of(), r.source_map, false)?
+
+    // Push packages in dependency-first order (using `Option` slots to move each out cleanly).
+    let slots: Vec<Option<UnresolvedPackage>> = Vec.with_capacity<Option<UnresolvedPackage>>(npkgs)
+    for p in move all_pkgs {
+        slots.push(.Some(move p))
+    }
+
+    let main_pid: Option<PackageId> = .None
+    for idx in order {
+        let cur_key: str = pkg_names[idx].clone()
+        let taken: Option<UnresolvedPackage> = std.Vec.replace<Option<UnresolvedPackage>>(mut slots, idx, .None) ?? .None
+        match move taken {
+            .Some(pkg) => {
+                let pid: PackageId = r.push_package_with_offset(move pkg, span_off)?
+                if cur_key == main_key {
+                    main_pid = .Some(pid)
+                }
+            }
+            .None => (),
+        }
+    }
+
+    match main_pid {
+        .Some(pid) => pid,
+        .None => fail wit_error_simple(.ValidationError, "failed to resolve main package"),
+    }
+}
+
+/// Parse and push a single in-memory WIT document `(file, src)` into `r`, returning the main `PackageId`.
+pub fn Resolve.push_str(mut r: Resolve, file: str, src: str) -> PackageId fails { WitError } {
+    let files: Vec<(str, str)> = []
+    files.push((file.clone(), src.clone()))
+    let group: UnresolvedPackageGroup = parse_package(files)?
+    r.push_group(move group)?
+}
+
+/// Parse and push a multi-file virtual WIT package `Vec<(path, contents)>` into `r`, returning the main `PackageId`.
+pub fn Resolve.push_files(mut r: Resolve, files: Vec<(str, str)>) -> PackageId fails { WitError } {
+    let group: UnresolvedPackageGroup = parse_package(files)?
+    r.push_group(move group)?
+}
+
+/// Convenience one-shot entrypoint: parse and resolve a single WIT source string into a `Resolve`
+/// (with `all_features: true` so all `@since` and `@unstable` declarations are retained for inspection/printing).
+pub fn parse_str(src: str) -> Resolve fails { WitError } {
+    let r: Resolve = Resolve.new_all_features()
+    let _: PackageId = r.push_str("<input>", src)?
+    r
+}

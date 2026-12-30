@@ -1,0 +1,1265 @@
+/// Canonical WIT pretty-printer (`print_package`, `print_resolve`) and RFC 8259 JSON summary
+/// serializer (`to_json` via `std.json.Writer`).
+namespace wit_parser
+
+// ---------------------------------------------------------------------------
+// 1. Canonical WIT Pretty Printer
+// ---------------------------------------------------------------------------
+
+/// Format a WIT identifier, prefixing `%` when it collides with a WIT keyword.
+priv fn fmt_wit_ident(name: str) -> str {
+    if is_wit_keyword(name) {
+        "%${name}"
+    } else {
+        name.clone()
+    }
+}
+
+/// Emit normalized doc comments as `/// ...` lines with `indent`.
+priv fn write_docs(mut out: std.bytes.Bytes, indent: str, docs: Docs) {
+    let .Some(contents) = docs.contents else { return }
+    let lines: Vec<str> = contents.split("\n")
+    for line in lines {
+        out.push_str(indent)
+        if line.is_empty() {
+            out.push_str("///\n")
+        } else {
+            out.push_str("/// ")
+            out.push_str(line)
+            out.push_byte('\n')
+        }
+    }
+}
+
+/// Emit `@since`, `@unstable`, and `@deprecated` gate attributes.
+priv fn write_stability(mut out: std.bytes.Bytes, indent: str, stab: Stability) {
+    match stab {
+        .Unknown => (),
+        .Stable { since, deprecated } => {
+            out.push_str(indent)
+            out.push_str("@since(version = ")
+            out.push_str(since.format())
+            out.push_str(")\n")
+            if deprecated is .Some(dv) {
+                out.push_str(indent)
+                out.push_str("@deprecated(version = ")
+                out.push_str(dv.format())
+                out.push_str(")\n")
+            }
+        }
+        .Unstable { feature, deprecated } => {
+            out.push_str(indent)
+            out.push_str("@unstable(feature = ")
+            out.push_str(fmt_wit_ident(feature))
+            out.push_str(")\n")
+            if deprecated is .Some(dv) {
+                out.push_str(indent)
+                out.push_str("@deprecated(version = ")
+                out.push_str(dv.format())
+                out.push_str(")\n")
+            }
+        }
+    }
+}
+
+/// Emit `@external-id("...")` if present.
+priv fn write_external_id(mut out: std.bytes.Bytes, indent: str, ext: Option<str>) {
+    let .Some(val) = ext else { return }
+    out.push_str(indent)
+    out.push_str("@external-id(")
+    std.json.push_str(mut out, val)
+    out.push_str(")\n")
+}
+
+/// Format an interface reference path relative to `cur_pkg`: local name if same package,
+/// else fully-qualified `ns:pkg/iface[@ver]`.
+priv fn format_iface_ref(r: Resolve, cur_pkg: PackageId, iface_id: InterfaceId) -> str {
+    let iface: view Interface = r.interfaces[iface_id.index]
+    let iname: str = match iface.name {
+        .Some(n) => n.clone(),
+        .None => "unnamed",
+    }
+    match iface.package {
+        .Some(pid) => {
+            if pid.index == cur_pkg.index {
+                fmt_wit_ident(iname)
+            } else {
+                let p: view Package = r.packages[pid.index]
+                let ns_s: str = fmt_wit_ident(p.name.ns)
+                let pn_s: str = fmt_wit_ident(p.name.name)
+                let in_s: str = fmt_wit_ident(iname)
+                match p.name.version {
+                    .Some(v) => "${ns_s}:${pn_s}/${in_s}@${v.format()}",
+                    .None => "${ns_s}:${pn_s}/${in_s}",
+                }
+            }
+        }
+        .None => fmt_wit_ident(iname),
+    }
+}
+
+/// Print a `Type` expression inside a scope whose local `TypeId -> name` aliases are in `local_names`.
+priv fn write_type_expr(r: Resolve, ty: Type, local_names: std.SecureMap<u64, str>, mut out: std.bytes.Bytes) {
+    match ty {
+        .Bool => out.push_str("bool"),
+        .U8 => out.push_str("u8"),
+        .U16 => out.push_str("u16"),
+        .U32 => out.push_str("u32"),
+        .U64 => out.push_str("u64"),
+        .S8 => out.push_str("s8"),
+        .S16 => out.push_str("s16"),
+        .S32 => out.push_str("s32"),
+        .S64 => out.push_str("s64"),
+        .F32 => out.push_str("f32"),
+        .F64 => out.push_str("f64"),
+        .Char => out.push_str("char"),
+        .String => out.push_str("string"),
+        .ErrorContext => out.push_str("error-context"),
+        .Id(tid) => {
+            if local_names.get_view(tid.index) is .Some(lname) {
+                let owned: str = lname.to_owned()
+                out.push_str(fmt_wit_ident(owned))
+                return
+            }
+            let td: view TypeDef = r.types[tid.index]
+            if td.name is .Some(tname) {
+                let owned: str = tname.clone()
+                out.push_str(fmt_wit_ident(owned))
+                return
+            }
+            write_anon_typedef_kind(r, td.kind, local_names, mut out)
+        }
+    }
+}
+
+priv fn write_anon_typedef_kind(r: Resolve, kind: TypeDefKind, local_names: std.SecureMap<u64, str>, mut out: std.bytes.Bytes) {
+    match kind {
+        .Type(t) => write_type_expr(r, t, local_names, mut out),
+        .List(t) => {
+            out.push_str("list<")
+            write_type_expr(r, t, local_names, mut out)
+            out.push_byte('>')
+        }
+        .FixedLengthList { ty, size } => {
+            out.push_str("list<")
+            write_type_expr(r, ty, local_names, mut out)
+            out.push_str(", ")
+            out.push_u64(size.to_u64())
+            out.push_byte('>')
+        }
+        .Map { key, value } => {
+            out.push_str("map<")
+            write_type_expr(r, key, local_names, mut out)
+            out.push_str(", ")
+            write_type_expr(r, value, local_names, mut out)
+            out.push_byte('>')
+        }
+        .Option(t) => {
+            out.push_str("option<")
+            write_type_expr(r, t, local_names, mut out)
+            out.push_byte('>')
+        }
+        .Result(res) => match (res.ok, res.err) {
+            (.None, .None) => out.push_str("result"),
+            (.Some(o), .None) => {
+                out.push_str("result<")
+                write_type_expr(r, o, local_names, mut out)
+                out.push_byte('>')
+            }
+            (.None, .Some(e)) => {
+                out.push_str("result<_, ")
+                write_type_expr(r, e, local_names, mut out)
+                out.push_byte('>')
+            }
+            (.Some(o), .Some(e)) => {
+                out.push_str("result<")
+                write_type_expr(r, o, local_names, mut out)
+                out.push_str(", ")
+                write_type_expr(r, e, local_names, mut out)
+                out.push_byte('>')
+            }
+        },
+        .Tuple(tup) => {
+            out.push_str("tuple<")
+            let i: u64 = 0u64
+            while i < tup.types.len() {
+                if i > 0u64 { out.push_str(", ") }
+                write_type_expr(r, tup.types[i], local_names, mut out)
+                i += 1u64
+            }
+            out.push_byte('>')
+        }
+        .Future(opt) => match opt {
+            .None => out.push_str("future"),
+            .Some(t) => {
+                out.push_str("future<")
+                write_type_expr(r, t, local_names, mut out)
+                out.push_byte('>')
+            }
+        },
+        .Stream(opt) => match opt {
+            .None => out.push_str("stream"),
+            .Some(t) => {
+                out.push_str("stream<")
+                write_type_expr(r, t, local_names, mut out)
+                out.push_byte('>')
+            }
+        },
+        .Handle(.Own(rid)) => {
+            out.push_str("own<")
+            write_resource_name(r, rid, local_names, mut out)
+            out.push_byte('>')
+        }
+        .Handle(.Borrow(rid)) => {
+            out.push_str("borrow<")
+            write_resource_name(r, rid, local_names, mut out)
+            out.push_byte('>')
+        }
+        _ => out.push_str("u32"),
+    }
+}
+
+priv fn write_resource_name(r: Resolve, rid: TypeId, local_names: std.SecureMap<u64, str>, mut out: std.bytes.Bytes) {
+    if local_names.get_view(rid.index) is .Some(lname) {
+        let owned: str = lname.to_owned()
+        out.push_str(fmt_wit_ident(owned))
+        return
+    }
+    let name: str = r.types[rid.index].name ?? "resource"
+    out.push_str(fmt_wit_ident(name))
+}
+
+/// Write a function signature `(a: T, b: U) [-> R | -> (x: T, y: U)]` (starting at `func` / `async func` / `get` / `set`).
+priv fn write_func_sig(r: Resolve, f: Function, skip_first_param: bool, local_names: std.SecureMap<u64, str>, mut out: std.bytes.Bytes) {
+    if f.kind.is_async() {
+        out.push_str("async ")
+    }
+    match f.kind.accessor() {
+        .Some(.Getter) => out.push_str("get("),
+        .Some(.Setter) => out.push_str("set("),
+        .None => out.push_str("func("),
+    }
+    let start_i: u64 = if skip_first_param && !f.params.is_empty() { 1u64 } else { 0u64 }
+    let i: u64 = start_i
+    while i < f.params.len() {
+        if i > start_i { out.push_str(", ") }
+        out.push_str(fmt_wit_ident(f.params[i].name))
+        out.push_str(": ")
+        write_type_expr(r, f.params[i].ty, local_names, mut out)
+        i += 1u64
+    }
+    out.push_byte(')')
+
+    match f.results {
+        .Empty => (),
+        .Anon(rt) => {
+            out.push_str(" -> ")
+            write_type_expr(r, rt, local_names, mut out)
+        }
+        .Named(nps) => {
+            out.push_str(" -> (")
+            let j: u64 = 0u64
+            while j < nps.len() {
+                if j > 0u64 { out.push_str(", ") }
+                out.push_str(fmt_wit_ident(nps[j].name))
+                out.push_str(": ")
+                write_type_expr(r, nps[j].ty, local_names, mut out)
+                j += 1u64
+            }
+            out.push_byte(')')
+        }
+    }
+}
+
+/// Write a named `TypeDef` declaration (record, variant, enum, flags, resource, or type alias).
+priv fn write_named_typedef(
+    r: Resolve,
+    tid: TypeId,
+    local_name: str,
+    res_funcs: [Function],
+    local_names: std.SecureMap<u64, str>,
+    indent: str,
+    mut out: std.bytes.Bytes,
+) {
+    let td: view TypeDef = r.types[tid.index]
+    write_docs(mut out, indent, td.docs)
+    write_stability(mut out, indent, td.stability)
+    write_external_id(mut out, indent, td.external_id)
+    let inner_indent: str = "${indent}  "
+
+    match td.kind {
+        .Record(rec) => {
+            out.push_str(indent)
+            out.push_str("record ")
+            out.push_str(fmt_wit_ident(local_name))
+            out.push_str(" {\n")
+            for f in rec.fields {
+                write_docs(mut out, inner_indent, f.docs)
+                out.push_str(inner_indent)
+                out.push_str(fmt_wit_ident(f.name))
+                out.push_str(": ")
+                write_type_expr(r, f.ty, local_names, mut out)
+                out.push_str(",\n")
+            }
+            out.push_str(indent)
+            out.push_str("}\n")
+        }
+        .Variant(v) => {
+            out.push_str(indent)
+            out.push_str("variant ")
+            out.push_str(fmt_wit_ident(local_name))
+            out.push_str(" {\n")
+            for c in v.cases {
+                write_docs(mut out, inner_indent, c.docs)
+                out.push_str(inner_indent)
+                out.push_str(fmt_wit_ident(c.name))
+                if c.ty is .Some(cty) {
+                    out.push_byte('(')
+                    write_type_expr(r, cty, local_names, mut out)
+                    out.push_byte(')')
+                }
+                out.push_str(",\n")
+            }
+            out.push_str(indent)
+            out.push_str("}\n")
+        }
+        .Enum(e) => {
+            out.push_str(indent)
+            out.push_str("enum ")
+            out.push_str(fmt_wit_ident(local_name))
+            out.push_str(" {\n")
+            for c in e.cases {
+                write_docs(mut out, inner_indent, c.docs)
+                out.push_str(inner_indent)
+                out.push_str(fmt_wit_ident(c.name))
+                out.push_str(",\n")
+            }
+            out.push_str(indent)
+            out.push_str("}\n")
+        }
+        .Flags(fl) => {
+            out.push_str(indent)
+            out.push_str("flags ")
+            out.push_str(fmt_wit_ident(local_name))
+            out.push_str(" {\n")
+            for f in fl.flags {
+                write_docs(mut out, inner_indent, f.docs)
+                out.push_str(inner_indent)
+                out.push_str(fmt_wit_ident(f.name))
+                out.push_str(",\n")
+            }
+            out.push_str(indent)
+            out.push_str("}\n")
+        }
+        .Resource => {
+            out.push_str(indent)
+            out.push_str("resource ")
+            out.push_str(fmt_wit_ident(local_name))
+            if res_funcs.is_empty() {
+                out.push_str(";\n")
+            } else {
+                out.push_str(" {\n")
+                for rf in res_funcs {
+                    write_docs(mut out, inner_indent, rf.docs)
+                    write_stability(mut out, inner_indent, rf.stability)
+                    write_external_id(mut out, inner_indent, rf.external_id)
+                    out.push_str(inner_indent)
+                    match rf.kind {
+                        .Constructor(res_id) => {
+                            out.push_str("constructor(")
+                            let pi: u64 = 0u64
+                            while pi < rf.params.len() {
+                                if pi > 0u64 { out.push_str(", ") }
+                                out.push_str(fmt_wit_ident(rf.params[pi].name))
+                                out.push_str(": ")
+                                write_type_expr(r, rf.params[pi].ty, local_names, mut out)
+                                pi += 1u64
+                            }
+                            out.push_byte(')')
+                            // Omit explicit return type for canonical shorthand `-> own<R>`.
+                            let is_shorthand: bool = match rf.results {
+                                .Anon(.Id(hid)) => match r.types[hid.index].kind {
+                                    .Handle(.Own(owned_id)) => owned_id.index == res_id.index,
+                                    _ => false,
+                                },
+                                _ => false,
+                            }
+                            if !is_shorthand {
+                                if rf.results is .Anon(rt) {
+                                    out.push_str(" -> ")
+                                    write_type_expr(r, rt, local_names, mut out)
+                                }
+                            }
+                            out.push_str(";\n")
+                        }
+                        .Static(_) | .AsyncStatic(_) | .StaticGetter(_) | .StaticSetter(_) => {
+                            out.push_str(fmt_wit_ident(rf.item_name()))
+                            out.push_str(": static ")
+                            write_func_sig(r, rf, false, local_names, mut out)
+                            out.push_str(";\n")
+                        }
+                        _ => {
+                            out.push_str(fmt_wit_ident(rf.item_name()))
+                            out.push_str(": ")
+                            write_func_sig(r, rf, true, local_names, mut out)
+                            out.push_str(";\n")
+                        }
+                    }
+                }
+                out.push_str(indent)
+                out.push_str("}\n")
+            }
+        }
+        _ => {
+            out.push_str(indent)
+            out.push_str("type ")
+            out.push_str(fmt_wit_ident(local_name))
+            out.push_str(" = ")
+            write_anon_typedef_kind(r, td.kind, local_names, mut out)
+            out.push_str(";\n")
+        }
+    }
+}
+
+/// Check if a named type `tid` in scope `cur_owner` is a `use` import from another interface.
+priv fn imported_use_source(r: Resolve, tid: TypeId, cur_owner: TypeOwner) -> Option<(InterfaceId, str)> {
+    let td: view TypeDef = r.types[tid.index]
+    if td.kind is .Type(.Id(target_id)) {
+        let target: view TypeDef = r.types[target_id.index]
+        if target.owner is .Interface(src_iid) {
+            let same_owner: bool = match cur_owner {
+                .Interface(ci) => ci.index == src_iid.index,
+                _ => false,
+            }
+            if !same_owner {
+                if target.name is .Some(orig_name) {
+                    return .Some((src_iid, orig_name.clone()))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Build a `TypeId -> local_name` lookup for all types visible in an interface/world scope
+/// (also mapping foreign target IDs of `use` aliases to their local name).
+priv fn build_local_type_names(r: Resolve, names: [str], tids: [TypeId]) -> std.SecureMap<u64, str> {
+    let m: std.SecureMap<u64, str> = new_u64_map<str>()
+    let i: u64 = 0u64
+    while i < names.len() {
+        let lname: str = names[i].clone()
+        let tid: TypeId = tids[i]
+        m.insert(tid.index, lname.clone())
+        // If this is a `use` alias to another interface's type, also map the target ID so
+        // references to that target inside handles/types resolve to the local alias name.
+        if r.types[tid.index].kind is .Type(.Id(target_id)) {
+            if !m.contains(target_id.index) {
+                m.insert(target_id.index, lname.clone())
+            }
+        }
+        i += 1u64
+    }
+    m
+}
+
+/// Print the items inside an interface body (`use`, types, resources, functions).
+priv fn write_interface_body(r: Resolve, cur_pkg: PackageId, iface_id: InterfaceId, indent: str, mut out: std.bytes.Bytes) {
+    let iface: view Interface = r.interfaces[iface_id.index]
+    let tkeys: [str] = iface.types.keys_view()
+    let tvals: [TypeId] = iface.types.values_view()
+    let local_names: std.SecureMap<u64, str> = build_local_type_names(r, tkeys, tvals)
+
+    // 1. Emit `use` declarations for imported types.
+    let is_used: Vec<bool> = Vec.filled<bool>(tkeys.len(), false)
+    let i: u64 = 0u64
+    while i < tkeys.len() {
+        let tid: TypeId = tvals[i]
+        if imported_use_source(r, tid, .Interface(iface_id)) is .Some((src_iid, orig_name)) {
+            is_used[i] = true
+            let td: view TypeDef = r.types[tid.index]
+            write_stability(mut out, indent, td.stability)
+            write_external_id(mut out, indent, td.external_id)
+            out.push_str(indent)
+            out.push_str("use ")
+            out.push_str(format_iface_ref(r, cur_pkg, src_iid))
+            out.push_str(".{")
+            out.push_str(fmt_wit_ident(orig_name))
+            if orig_name != tkeys[i] {
+                out.push_str(" as ")
+                out.push_str(fmt_wit_ident(tkeys[i]))
+            }
+            out.push_str("};\n")
+        }
+        i += 1u64
+    }
+
+    // 2. Emit locally defined types (with resource methods attached to their resource block).
+    let fvals: [Function] = iface.functions.values_view()
+    i = 0u64
+    while i < tkeys.len() {
+        if !is_used[i] {
+            let tid: TypeId = tvals[i]
+            let rfuncs: Vec<Function> = []
+            if r.types[tid.index].kind is .Resource {
+                for f in fvals {
+                    if f.kind.resource() is .Some(rid) {
+                        if rid.index == tid.index {
+                            rfuncs.push(f.clone())
+                        }
+                    }
+                }
+            }
+            write_named_typedef(r, tid, tkeys[i], rfuncs.view_of(), local_names, indent, mut out)
+        }
+        i += 1u64
+    }
+
+    // 3. Emit freestanding functions (non-resource functions).
+    for f in fvals {
+        if f.kind.resource().is_none() {
+            write_docs(mut out, indent, f.docs)
+            write_stability(mut out, indent, f.stability)
+            write_external_id(mut out, indent, f.external_id)
+            out.push_str(indent)
+            out.push_str(fmt_wit_ident(f.item_name()))
+            out.push_str(": ")
+            write_func_sig(r, f, false, local_names, mut out)
+            out.push_str(";\n")
+        }
+    }
+}
+
+/// Print a named interface declaration.
+priv fn write_interface(r: Resolve, cur_pkg: PackageId, iface_id: InterfaceId, indent: str, mut out: std.bytes.Bytes) {
+    let iface: view Interface = r.interfaces[iface_id.index]
+    let iname: str = match iface.name {
+        .Some(n) => n.clone(),
+        .None => "unnamed",
+    }
+    write_docs(mut out, indent, iface.docs)
+    write_stability(mut out, indent, iface.stability)
+    out.push_str(indent)
+    out.push_str("interface ")
+    out.push_str(fmt_wit_ident(iname))
+    out.push_str(" {\n")
+    write_interface_body(r, cur_pkg, iface_id, "${indent}  ", mut out)
+    out.push_str(indent)
+    out.push_str("}\n")
+}
+
+/// Print a world declaration.
+priv fn write_world(r: Resolve, cur_pkg: PackageId, world_id: WorldId, indent: str, mut out: std.bytes.Bytes) {
+    let w: view World = r.worlds[world_id.index]
+    write_docs(mut out, indent, w.docs)
+    write_stability(mut out, indent, w.stability)
+    out.push_str(indent)
+    out.push_str("world ")
+    out.push_str(fmt_wit_ident(w.name))
+    out.push_str(" {\n")
+    let inner: str = "${indent}  "
+
+    // Collect world-level imported types to build local type name scope.
+    let wt_names: Vec<str> = []
+    let wt_ids: Vec<TypeId> = []
+    for entry in w.imports.values_view() {
+        if entry.key is .Name(n) {
+            if entry.item is .Type { id, .. } {
+                wt_names.push(n.clone())
+                wt_ids.push(id)
+            }
+        }
+    }
+    let local_names: std.SecureMap<u64, str> = build_local_type_names(r, wt_names.view_of(), wt_ids.view_of())
+
+    // 1. Emit world-level `use` statements and local type definitions / resources.
+    let i: u64 = 0u64
+    while i < wt_names.len() {
+        let tid: TypeId = wt_ids[i]
+        let tname: str = wt_names[i].clone()
+        if imported_use_source(r, tid, .World(world_id)) is .Some((src_iid, orig_name)) {
+            let td: view TypeDef = r.types[tid.index]
+            write_stability(mut out, inner, td.stability)
+            write_external_id(mut out, inner, td.external_id)
+            out.push_str(inner)
+            out.push_str("use ")
+            out.push_str(format_iface_ref(r, cur_pkg, src_iid))
+            out.push_str(".{")
+            out.push_str(fmt_wit_ident(orig_name))
+            if orig_name != tname {
+                out.push_str(" as ")
+                out.push_str(fmt_wit_ident(tname))
+            }
+            out.push_str("};\n")
+        } else {
+            let rfuncs: Vec<Function> = []
+            if r.types[tid.index].kind is .Resource {
+                for entry in w.imports.values_view() {
+                    if entry.item is .Function(f) {
+                        if f.kind.resource() is .Some(rid) {
+                            if rid.index == tid.index {
+                                rfuncs.push(f.clone())
+                            }
+                        }
+                    }
+                }
+            }
+            write_named_typedef(r, tid, tname, rfuncs.view_of(), local_names, inner, mut out)
+        }
+        i += 1u64
+    }
+
+    // 2. Emit world imports (interfaces and freestanding functions).
+    for entry in w.imports.values_view() {
+        write_world_extern(r, cur_pkg, true, entry, local_names, inner, mut out)
+    }
+
+    // 3. Emit world exports.
+    for entry in w.exports.values_view() {
+        write_world_extern(r, cur_pkg, false, entry, local_names, inner, mut out)
+    }
+
+    out.push_str(indent)
+    out.push_str("}\n")
+}
+
+priv fn write_world_extern(
+    r: Resolve,
+    cur_pkg: PackageId,
+    is_import: bool,
+    entry: WorldEntry,
+    local_names: std.SecureMap<u64, str>,
+    indent: str,
+    mut out: std.bytes.Bytes,
+) {
+    let kw: str = if is_import { "import " } else { "export " }
+    match entry.item {
+        .Type { .. } => (),
+        .Function(f) => {
+            if f.kind.resource().is_some() { return }
+            write_docs(mut out, indent, f.docs)
+            write_stability(mut out, indent, f.stability)
+            write_external_id(mut out, indent, f.external_id)
+            out.push_str(indent)
+            out.push_str(kw)
+            out.push_str(fmt_wit_ident(f.item_name()))
+            out.push_str(": ")
+            write_func_sig(r, f, false, local_names, mut out)
+            out.push_str(";\n")
+        }
+        .Interface { id, stability, external_id, docs, .. } => {
+            let iface: view Interface = r.interfaces[id.index]
+            match entry.key {
+                .Interface(_) => {
+                    write_docs(mut out, indent, docs)
+                    write_stability(mut out, indent, stability)
+                    write_external_id(mut out, indent, external_id)
+                    out.push_str(indent)
+                    out.push_str(kw)
+                    out.push_str(format_iface_ref(r, cur_pkg, id))
+                    out.push_str(";\n")
+                }
+                .Name(label) => {
+                    if iface.name.is_none() {
+                        // Inline anonymous interface.
+                        write_docs(mut out, indent, iface.docs)
+                        write_stability(mut out, indent, stability)
+                        write_external_id(mut out, indent, external_id)
+                        out.push_str(indent)
+                        out.push_str(kw)
+                        out.push_str(fmt_wit_ident(label))
+                        out.push_str(": interface {\n")
+                        write_interface_body(r, cur_pkg, id, "${indent}  ", mut out)
+                        out.push_str(indent)
+                        out.push_str("}\n")
+                    } else {
+                        // Named path import/export `import label: iface;`.
+                        write_docs(mut out, indent, docs)
+                        write_stability(mut out, indent, stability)
+                        write_external_id(mut out, indent, external_id)
+                        out.push_str(indent)
+                        out.push_str(kw)
+                        out.push_str(fmt_wit_ident(label))
+                        out.push_str(": ")
+                        out.push_str(format_iface_ref(r, cur_pkg, id))
+                        out.push_str(";\n")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn write_package_name(p: PackageName, mut out: std.bytes.Bytes) {
+    out.push_str(fmt_wit_ident(p.ns))
+    out.push_byte(':')
+    out.push_str(fmt_wit_ident(p.name))
+    if p.version is .Some(v) {
+        out.push_byte('@')
+        out.push_str(v.format())
+    }
+}
+
+/// Pretty-print a single resolved package `pkg_id` as valid, canonical WIT source text.
+pub fn print_package(r: Resolve, pkg_id: PackageId) -> str {
+    if pkg_id.index >= r.packages.len() { return "" }
+    let pkg: view Package = r.packages[pkg_id.index]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+
+    write_docs(mut out, "", pkg.docs)
+    out.push_str("package ")
+    write_package_name(pkg.name, mut out)
+    out.push_str(";\n")
+
+    for iid in pkg.interfaces.values_view() {
+        out.push_byte('\n')
+        write_interface(r, pkg_id, iid, "", mut out)
+    }
+
+    for wid in pkg.worlds.values_view() {
+        out.push_byte('\n')
+        write_world(r, pkg_id, wid, "", mut out)
+    }
+
+    out.to_str() ?? ""
+}
+
+/// Pretty-print an entire `Resolve` (including multi-package graphs using nested `package ns:name { ... }`
+/// blocks for dependencies and a top-level `package` header for the last/root package) as valid WIT.
+pub fn print_resolve(r: Resolve) -> str {
+    let np: u64 = r.packages.len()
+    if np == 0u64 { return "" }
+    if np == 1u64 {
+        return print_package(r, PackageId { index: 0u64 })
+    }
+    let root_id: PackageId = PackageId { index: np - 1u64 }
+    let root_pkg: view Package = r.packages[root_id.index]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+
+    write_docs(mut out, "", root_pkg.docs)
+    out.push_str("package ")
+    write_package_name(root_pkg.name, mut out)
+    out.push_str(";\n")
+
+    // Emit dependency packages as nested `package ns:name { ... }` blocks.
+    let pi: u64 = 0u64
+    while pi < root_id.index {
+        let dep_id: PackageId = PackageId { index: pi }
+        let dep: view Package = r.packages[pi]
+        out.push_byte('\n')
+        write_docs(mut out, "", dep.docs)
+        out.push_str("package ")
+        write_package_name(dep.name, mut out)
+        out.push_str(" {\n")
+        for iid in dep.interfaces.values_view() {
+            write_interface(r, dep_id, iid, "  ", mut out)
+        }
+        for wid in dep.worlds.values_view() {
+            write_world(r, dep_id, wid, "  ", mut out)
+        }
+        out.push_str("}\n")
+        pi += 1u64
+    }
+
+    // Emit root package interfaces and worlds.
+    for iid in root_pkg.interfaces.values_view() {
+        out.push_byte('\n')
+        write_interface(r, root_id, iid, "", mut out)
+    }
+    for wid in root_pkg.worlds.values_view() {
+        out.push_byte('\n')
+        write_world(r, root_id, wid, "", mut out)
+    }
+
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// 2. JSON Summary Serializer (`std.json.Writer`)
+// ---------------------------------------------------------------------------
+
+priv fn json_write_docs(mut w: std.json.Writer, docs: Docs) {
+    if docs.contents is .Some(c) {
+        w.key("docs")
+        w.begin_object()
+        w.field_str("contents", c)
+        w.end_object()
+    }
+}
+
+priv fn json_write_stability(mut w: std.json.Writer, stab: Stability) {
+    match stab {
+        .Unknown => (),
+        .Stable { since, deprecated } => {
+            w.key("stability")
+            w.begin_object()
+            w.key("stable")
+            w.begin_object()
+            w.field_str("since", since.format())
+            if deprecated is .Some(dv) {
+                w.field_str("deprecated", dv.format())
+            }
+            w.end_object()
+            w.end_object()
+        }
+        .Unstable { feature, deprecated } => {
+            w.key("stability")
+            w.begin_object()
+            w.key("unstable")
+            w.begin_object()
+            w.field_str("feature", feature)
+            if deprecated is .Some(dv) {
+                w.field_str("deprecated", dv.format())
+            }
+            w.end_object()
+            w.end_object()
+        }
+    }
+}
+
+priv fn json_write_type(mut w: std.json.Writer, ty: Type) {
+    match ty {
+        .Bool => w.str("bool"),
+        .U8 => w.str("u8"),
+        .U16 => w.str("u16"),
+        .U32 => w.str("u32"),
+        .U64 => w.str("u64"),
+        .S8 => w.str("s8"),
+        .S16 => w.str("s16"),
+        .S32 => w.str("s32"),
+        .S64 => w.str("s64"),
+        .F32 => w.str("f32"),
+        .F64 => w.str("f64"),
+        .Char => w.str("char"),
+        .String => w.str("string"),
+        .ErrorContext => w.str("error-context"),
+        .Id(id) => w.u64(id.index),
+    }
+}
+
+priv fn json_write_opt_type(mut w: std.json.Writer, opt: Option<Type>) {
+    match opt {
+        .Some(t) => json_write_type(mut w, t),
+        .None => w.null(),
+    }
+}
+
+priv fn json_write_func_kind(mut w: std.json.Writer, k: FunctionKind) {
+    match k {
+        .Freestanding => w.str("freestanding"),
+        .AsyncFreestanding => w.str("async-freestanding"),
+        .Getter => w.str("getter"),
+        .Setter => w.str("setter"),
+        .Method(id) => {
+            w.begin_object()
+            w.field_u64("method", id.index)
+            w.end_object()
+        }
+        .AsyncMethod(id) => {
+            w.begin_object()
+            w.field_u64("async-method", id.index)
+            w.end_object()
+        }
+        .MethodGetter(id) => {
+            w.begin_object()
+            w.field_u64("method-getter", id.index)
+            w.end_object()
+        }
+        .MethodSetter(id) => {
+            w.begin_object()
+            w.field_u64("method-setter", id.index)
+            w.end_object()
+        }
+        .Static(id) => {
+            w.begin_object()
+            w.field_u64("static", id.index)
+            w.end_object()
+        }
+        .AsyncStatic(id) => {
+            w.begin_object()
+            w.field_u64("async-static", id.index)
+            w.end_object()
+        }
+        .StaticGetter(id) => {
+            w.begin_object()
+            w.field_u64("static-getter", id.index)
+            w.end_object()
+        }
+        .StaticSetter(id) => {
+            w.begin_object()
+            w.field_u64("static-setter", id.index)
+            w.end_object()
+        }
+        .Constructor(id) => {
+            w.begin_object()
+            w.field_u64("constructor", id.index)
+            w.end_object()
+        }
+    }
+}
+
+priv fn json_write_function(mut w: std.json.Writer, f: Function) {
+    w.begin_object()
+    w.field_str("name", f.name)
+    w.key("kind")
+    json_write_func_kind(mut w, f.kind)
+    w.key("params")
+    w.begin_array()
+    for p in f.params {
+        w.begin_object()
+        if !p.name.is_empty() { w.field_str("name", p.name) }
+        w.key("type")
+        json_write_type(mut w, p.ty)
+        w.end_object()
+    }
+    w.end_array()
+    match f.results {
+        .Empty => (),
+        .Anon(rt) => {
+            w.key("result")
+            json_write_type(mut w, rt)
+        }
+        .Named(nps) => {
+            w.key("results")
+            w.begin_array()
+            for np in nps {
+                w.begin_object()
+                w.field_str("name", np.name)
+                w.key("type")
+                json_write_type(mut w, np.ty)
+                w.end_object()
+            }
+            w.end_array()
+        }
+    }
+    json_write_docs(mut w, f.docs)
+    json_write_stability(mut w, f.stability)
+    if f.external_id is .Some(eid) {
+        w.field_str("external_id", eid)
+    }
+    w.end_object()
+}
+
+priv fn json_write_world_items(mut w: std.json.Writer, entries: [WorldEntry]) {
+    w.begin_object()
+    for entry in entries {
+        let key_str: str = match entry.key {
+            .Name(n) => n.clone(),
+            .Interface(id) => "interface-${id.index}",
+        }
+        w.key(key_str)
+        w.begin_object()
+        match entry.item {
+            .Interface { id, stability, external_id, docs, .. } => {
+                w.key("interface")
+                w.begin_object()
+                w.field_u64("id", id.index)
+                json_write_stability(mut w, stability)
+                if external_id is .Some(eid) {
+                    w.field_str("external_id", eid)
+                }
+                json_write_docs(mut w, docs)
+                w.end_object()
+            }
+            .Function(f) => {
+                w.key("function")
+                json_write_function(mut w, f)
+            }
+            .Type { id, .. } => {
+                w.field_u64("type", id.index)
+            }
+        }
+        w.end_object()
+    }
+    w.end_object()
+}
+
+priv fn json_write_typedef(mut w: std.json.Writer, td: TypeDef) {
+    w.begin_object()
+    match td.name {
+        .Some(n) => w.field_str("name", n),
+        .None => w.field_null("name"),
+    }
+    w.key("kind")
+    match td.kind {
+        .Resource => w.str("resource"),
+        .Unknown => w.str("unknown"),
+        .Type(t) => {
+            w.begin_object()
+            w.key("type")
+            json_write_type(mut w, t)
+            w.end_object()
+        }
+        .List(t) => {
+            w.begin_object()
+            w.key("list")
+            json_write_type(mut w, t)
+            w.end_object()
+        }
+        .FixedLengthList { ty, size } => {
+            w.begin_object()
+            w.key("fixed-length-list")
+            w.begin_array()
+            json_write_type(mut w, ty)
+            w.u64(size.to_u64())
+            w.end_array()
+            w.end_object()
+        }
+        .Map { key, value } => {
+            w.begin_object()
+            w.key("map")
+            w.begin_array()
+            json_write_type(mut w, key)
+            json_write_type(mut w, value)
+            w.end_array()
+            w.end_object()
+        }
+        .Option(t) => {
+            w.begin_object()
+            w.key("option")
+            json_write_type(mut w, t)
+            w.end_object()
+        }
+        .Future(opt) => {
+            w.begin_object()
+            w.key("future")
+            json_write_opt_type(mut w, opt)
+            w.end_object()
+        }
+        .Stream(opt) => {
+            w.begin_object()
+            w.key("stream")
+            json_write_opt_type(mut w, opt)
+            w.end_object()
+        }
+        .Result(res) => {
+            w.begin_object()
+            w.key("result")
+            w.begin_object()
+            w.key("ok")
+            json_write_opt_type(mut w, res.ok)
+            w.key("err")
+            json_write_opt_type(mut w, res.err)
+            w.end_object()
+            w.end_object()
+        }
+        .Handle(h) => {
+            w.begin_object()
+            w.key("handle")
+            w.begin_object()
+            match h {
+                .Own(id) => w.field_u64("own", id.index),
+                .Borrow(id) => w.field_u64("borrow", id.index),
+            }
+            w.end_object()
+            w.end_object()
+        }
+        .Tuple(tup) => {
+            w.begin_object()
+            w.key("tuple")
+            w.begin_object()
+            w.key("types")
+            w.begin_array()
+            for t in tup.types { json_write_type(mut w, t) }
+            w.end_array()
+            w.end_object()
+            w.end_object()
+        }
+        .Record(rec) => {
+            w.begin_object()
+            w.key("record")
+            w.begin_object()
+            w.key("fields")
+            w.begin_array()
+            for f in rec.fields {
+                w.begin_object()
+                w.field_str("name", f.name)
+                w.key("type")
+                json_write_type(mut w, f.ty)
+                json_write_docs(mut w, f.docs)
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+            w.end_object()
+        }
+        .Variant(v) => {
+            w.begin_object()
+            w.key("variant")
+            w.begin_object()
+            w.key("cases")
+            w.begin_array()
+            for c in v.cases {
+                w.begin_object()
+                w.field_str("name", c.name)
+                w.key("type")
+                json_write_opt_type(mut w, c.ty)
+                json_write_docs(mut w, c.docs)
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+            w.end_object()
+        }
+        .Enum(e) => {
+            w.begin_object()
+            w.key("enum")
+            w.begin_object()
+            w.key("cases")
+            w.begin_array()
+            for c in e.cases {
+                w.begin_object()
+                w.field_str("name", c.name)
+                json_write_docs(mut w, c.docs)
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+            w.end_object()
+        }
+        .Flags(fl) => {
+            w.begin_object()
+            w.key("flags")
+            w.begin_object()
+            w.key("flags")
+            w.begin_array()
+            for f in fl.flags {
+                w.begin_object()
+                w.field_str("name", f.name)
+                json_write_docs(mut w, f.docs)
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+            w.end_object()
+        }
+    }
+    w.key("owner")
+    match td.owner {
+        .World(id) => {
+            w.begin_object()
+            w.field_u64("world", id.index)
+            w.end_object()
+        }
+        .Interface(id) => {
+            w.begin_object()
+            w.field_u64("interface", id.index)
+            w.end_object()
+        }
+        .None => w.null(),
+    }
+    json_write_docs(mut w, td.docs)
+    json_write_stability(mut w, td.stability)
+    if td.external_id is .Some(eid) {
+        w.field_str("external_id", eid)
+    }
+    w.end_object()
+}
+
+/// Serialize a `Resolve` into compact RFC 8259 JSON matching `wit-parser`'s JSON schema
+/// (`worlds`, `interfaces`, `types`, `packages`) using `std.json.Writer`.
+pub fn to_json(r: Resolve) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+
+    // worlds
+    w.key("worlds")
+    w.begin_array()
+    for world in r.worlds {
+        w.begin_object()
+        w.field_str("name", world.name)
+        w.key("imports")
+        json_write_world_items(mut w, world.imports.values_view())
+        w.key("exports")
+        json_write_world_items(mut w, world.exports.values_view())
+        match world.package {
+            .Some(pid) => w.field_u64("package", pid.index),
+            .None => w.field_null("package"),
+        }
+        json_write_docs(mut w, world.docs)
+        json_write_stability(mut w, world.stability)
+        w.end_object()
+    }
+    w.end_array()
+
+    // interfaces
+    w.key("interfaces")
+    w.begin_array()
+    for iface in r.interfaces {
+        w.begin_object()
+        match iface.name {
+            .Some(n) => w.field_str("name", n),
+            .None => w.field_null("name"),
+        }
+        w.key("types")
+        w.begin_object()
+        let tkeys: [str] = iface.types.keys_view()
+        let tvals: [TypeId] = iface.types.values_view()
+        let i: u64 = 0u64
+        while i < tkeys.len() {
+            w.field_u64(tkeys[i], tvals[i].index)
+            i += 1u64
+        }
+        w.end_object()
+        w.key("functions")
+        w.begin_object()
+        let fkeys: [str] = iface.functions.keys_view()
+        let fvals: [Function] = iface.functions.values_view()
+        let j: u64 = 0u64
+        while j < fkeys.len() {
+            w.key(fkeys[j])
+            json_write_function(mut w, fvals[j])
+            j += 1u64
+        }
+        w.end_object()
+        json_write_docs(mut w, iface.docs)
+        json_write_stability(mut w, iface.stability)
+        match iface.package {
+            .Some(pid) => w.field_u64("package", pid.index),
+            .None => w.field_null("package"),
+        }
+        w.end_object()
+    }
+    w.end_array()
+
+    // types
+    w.key("types")
+    w.begin_array()
+    for td in r.types {
+        json_write_typedef(mut w, td)
+    }
+    w.end_array()
+
+    // packages
+    w.key("packages")
+    w.begin_array()
+    for pkg in r.packages {
+        w.begin_object()
+        w.field_str("name", pkg.name.format())
+        json_write_docs(mut w, pkg.docs)
+        w.key("interfaces")
+        w.begin_object()
+        let ikeys: [str] = pkg.interfaces.keys_view()
+        let ivals: [InterfaceId] = pkg.interfaces.values_view()
+        let ii: u64 = 0u64
+        while ii < ikeys.len() {
+            w.field_u64(ikeys[ii], ivals[ii].index)
+            ii += 1u64
+        }
+        w.end_object()
+        w.key("worlds")
+        w.begin_object()
+        let wkeys: [str] = pkg.worlds.keys_view()
+        let wvals: [WorldId] = pkg.worlds.values_view()
+        let wi: u64 = 0u64
+        while wi < wkeys.len() {
+            w.field_u64(wkeys[wi], wvals[wi].index)
+            wi += 1u64
+        }
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+
+    w.end_object()
+    w.finish()
+}

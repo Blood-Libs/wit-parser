@@ -1,0 +1,805 @@
+/// WebAssembly Component Model WIT IDL lexer/tokenizer.
+/// Implements `component-model/design/mvp/WIT.md` and `wasm-tools/crates/wit-parser/src/ast/lex.rs`:
+/// - UTF-8 BOM skipping and CRLF folding
+/// - Rejection of Unicode bidi override/isolate codepoints (CVE-2021-42574), deprecated codepoints,
+///   and non-whitespace control characters
+/// - Line comments `//`, nestable block comments `/* ... */` (depth-guarded by `MAX_DEPTH = 64`),
+///   and doc comments `///` and `/** ... */`
+/// - Strict kebab-case identifiers, `%keyword` explicit identifier escapes, string literals,
+///   integers, punctuation, and all WIT keywords.
+namespace wit_parser
+
+/// Classification of a single WIT lexical token.
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Eof,
+
+    // Documentation comments (`/// ...` and `/** ... */`)
+    DocComment,
+
+    // Punctuation
+    Equals,
+    Comma,
+    Colon,
+    Period,
+    Semicolon,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    Lt,
+    Gt,
+    RArrow,
+    Star,
+    At,
+    Slash,
+    Plus,
+    Minus,
+
+    // Literals & identifiers
+    StringLit,
+    Integer,
+    Id,
+    ExplicitId,
+
+    // WIT keywords
+    KwPackage,
+    KwInterface,
+    KwWorld,
+    KwUse,
+    KwType,
+    KwRecord,
+    KwVariant,
+    KwEnum,
+    KwFlags,
+    KwResource,
+    KwFunc,
+    KwImport,
+    KwExport,
+    KwInclude,
+    KwWith,
+    KwAs,
+    KwFrom,
+    KwStatic,
+    KwConstructor,
+    KwBorrow,
+    KwOwn,
+    KwList,
+    KwMap,
+    KwOption,
+    KwResult,
+    KwTuple,
+    KwFuture,
+    KwStream,
+    KwErrorContext,
+    KwU8,
+    KwU16,
+    KwU32,
+    KwU64,
+    KwS8,
+    KwS16,
+    KwS32,
+    KwS64,
+    KwF32,
+    KwF64,
+    KwBool,
+    KwChar,
+    KwString,
+    KwAsync,
+    KwUnderscore,
+}
+
+/// A single WIT token with its source byte span.
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+/// Human-readable description of a `TokenKind` for syntax diagnostics.
+pub fn TokenKind.describe(k: TokenKind) -> str {
+    match k {
+        .Eof => "eof",
+        .DocComment => "a doc comment",
+        .Equals => "'='",
+        .Comma => "','",
+        .Colon => "':'",
+        .Period => "'.'",
+        .Semicolon => "';'",
+        .LParen => "'('",
+        .RParen => "')'",
+        .LBrace => "'{'",
+        .RBrace => "'}'",
+        .Lt => "'<'",
+        .Gt => "'>'",
+        .RArrow => "'->'",
+        .Star => "'*'",
+        .At => "'@'",
+        .Slash => "'/'",
+        .Plus => "'+'",
+        .Minus => "'-'",
+        .StringLit => "a string literal",
+        .Integer => "an integer",
+        .Id => "an identifier",
+        .ExplicitId => "an '%' identifier",
+        .KwPackage => "keyword `package`",
+        .KwInterface => "keyword `interface`",
+        .KwWorld => "keyword `world`",
+        .KwUse => "keyword `use`",
+        .KwType => "keyword `type`",
+        .KwRecord => "keyword `record`",
+        .KwVariant => "keyword `variant`",
+        .KwEnum => "keyword `enum`",
+        .KwFlags => "keyword `flags`",
+        .KwResource => "keyword `resource`",
+        .KwFunc => "keyword `func`",
+        .KwImport => "keyword `import`",
+        .KwExport => "keyword `export`",
+        .KwInclude => "keyword `include`",
+        .KwWith => "keyword `with`",
+        .KwAs => "keyword `as`",
+        .KwFrom => "keyword `from`",
+        .KwStatic => "keyword `static`",
+        .KwConstructor => "keyword `constructor`",
+        .KwBorrow => "keyword `borrow`",
+        .KwOwn => "keyword `own`",
+        .KwList => "keyword `list`",
+        .KwMap => "keyword `map`",
+        .KwOption => "keyword `option`",
+        .KwResult => "keyword `result`",
+        .KwTuple => "keyword `tuple`",
+        .KwFuture => "keyword `future`",
+        .KwStream => "keyword `stream`",
+        .KwErrorContext => "keyword `error-context`",
+        .KwU8 => "keyword `u8`",
+        .KwU16 => "keyword `u16`",
+        .KwU32 => "keyword `u32`",
+        .KwU64 => "keyword `u64`",
+        .KwS8 => "keyword `s8`",
+        .KwS16 => "keyword `s16`",
+        .KwS32 => "keyword `s32`",
+        .KwS64 => "keyword `s64`",
+        .KwF32 => "keyword `f32`",
+        .KwF64 => "keyword `f64`",
+        .KwBool => "keyword `bool`",
+        .KwChar => "keyword `char`",
+        .KwString => "keyword `string`",
+        .KwAsync => "keyword `async`",
+        .KwUnderscore => "keyword `_`",
+    }
+}
+
+/// Decode one UTF-8 scalar at byte offset `at` in `src`. Returns `(codepoint, byte_len)`.
+/// On malformed bytes, returns `(0xFFFD, 1)`.
+priv fn decode_utf8_at(src: str, at: u64) -> (u32, u64) {
+    let n: u64 = src.len()
+    if at >= n { return (0u32, 0u64) }
+    let b0: u8 = src.byte(at)
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    if b0 >= 0xc2u8 && b0 <= 0xdfu8 && at + 1u64 < n {
+        let b1: u8 = src.byte(at + 1u64)
+        if (b1 & 0xc0u8) == 0x80u8 {
+            let cp: u32 = (((b0 & 0x1fu8).to_u32()) << 6u32) | ((b1 & 0x3fu8).to_u32())
+            return (cp, 2u64)
+        }
+    } else if b0 >= 0xe0u8 && b0 <= 0xefu8 && at + 2u64 < n {
+        let b1: u8 = src.byte(at + 1u64)
+        let b2: u8 = src.byte(at + 2u64)
+        if (b1 & 0xc0u8) == 0x80u8 && (b2 & 0xc0u8) == 0x80u8 {
+            let cp: u32 = (((b0 & 0x0fu8).to_u32()) << 12u32)
+                | (((b1 & 0x3fu8).to_u32()) << 6u32)
+                | ((b2 & 0x3fu8).to_u32())
+            return (cp, 3u64)
+        }
+    } else if b0 >= 0xf0u8 && b0 <= 0xf4u8 && at + 3u64 < n {
+        let b1: u8 = src.byte(at + 1u64)
+        let b2: u8 = src.byte(at + 2u64)
+        let b3: u8 = src.byte(at + 3u64)
+        if (b1 & 0xc0u8) == 0x80u8 && (b2 & 0xc0u8) == 0x80u8 && (b3 & 0xc0u8) == 0x80u8 {
+            let cp: u32 = (((b0 & 0x07u8).to_u32()) << 18u32)
+                | (((b1 & 0x3fu8).to_u32()) << 12u32)
+                | (((b2 & 0x3fu8).to_u32()) << 6u32)
+                | ((b3 & 0x3fu8).to_u32())
+            return (cp, 4u64)
+        }
+    }
+    (0xfffdu32, 1u64)
+}
+
+/// Encode a valid Unicode scalar value (`0..=0x10FFFF`, non-surrogate) as UTF-8 into `out`.
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+/// Check whether `cp` is a forbidden Unicode bidirectional override/isolate codepoint (CVE-2021-42574).
+pub fn is_forbidden_bidi(cp: u32) -> bool {
+    (cp >= 0x202au32 && cp <= 0x202eu32) || (cp >= 0x2066u32 && cp <= 0x2069u32)
+}
+
+/// Check whether `cp` is a deprecated/discouraged Unicode codepoint rejected by WIT.
+priv fn is_deprecated_codepoint(cp: u32) -> bool {
+    cp == 0x0149u32
+        || cp == 0x0673u32
+        || cp == 0x0f77u32
+        || cp == 0x0f79u32
+        || cp == 0x17a3u32
+        || cp == 0x17a4u32
+        || cp == 0x17b4u32
+        || cp == 0x17b5u32
+}
+
+/// Check whether `cp` is a Unicode C0/C1 control codepoint disallowed in WIT source text.
+priv fn is_disallowed_control(cp: u32) -> bool {
+    if cp == 0x09u32 || cp == 0x0au32 || cp == 0x0du32 { return false }
+    cp < 0x20u32 || (cp >= 0x7fu32 && cp <= 0x9fu32)
+}
+
+/// Scan the entire source text for disallowed Unicode bidi, deprecated, or control codepoints.
+priv fn validate_source_codepoints(file: str, src: str) fails { WitError } {
+    let n: u64 = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = src.byte(i)
+        if b < 0x80u8 {
+            if b != 0x09u8 && b != 0x0au8 && b != 0x0du8 && (b < 0x20u8 || b == 0x7fu8) {
+                fail wit_error_at(.LexError, "disallowed control character in WIT source", file, src, i, i + 1u64)
+            }
+            i += 1u64
+        } else {
+            let (cp, clen): (u32, u64) = decode_utf8_at(src, i)
+            if is_forbidden_bidi(cp) {
+                fail wit_error_at(.LexError, "forbidden Unicode bidirectional control character in WIT source", file, src, i, i + clen)
+            }
+            if is_deprecated_codepoint(cp) {
+                fail wit_error_at(.LexError, "deprecated Unicode codepoint in WIT source", file, src, i, i + clen)
+            }
+            if is_disallowed_control(cp) {
+                fail wit_error_at(.LexError, "disallowed Unicode control character in WIT source", file, src, i, i + clen)
+            }
+            i += clen
+        }
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10u8 }
+    else { b - 'A' + 10u8 }
+}
+
+priv fn is_ident_start_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || b == '_'
+}
+
+priv fn is_ident_continue_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '_' || b == '-'
+}
+
+/// Classify a lexed identifier slice as a WIT keyword or `TokenKind.Id`.
+pub fn classify_keyword(word: str) -> TokenKind {
+    match word {
+        "package" => .KwPackage,
+        "interface" => .KwInterface,
+        "world" => .KwWorld,
+        "use" => .KwUse,
+        "type" => .KwType,
+        "record" => .KwRecord,
+        "variant" => .KwVariant,
+        "enum" => .KwEnum,
+        "flags" => .KwFlags,
+        "resource" => .KwResource,
+        "func" => .KwFunc,
+        "import" => .KwImport,
+        "export" => .KwExport,
+        "include" => .KwInclude,
+        "with" => .KwWith,
+        "as" => .KwAs,
+        "from" => .KwFrom,
+        "static" => .KwStatic,
+        "constructor" => .KwConstructor,
+        "borrow" => .KwBorrow,
+        "own" => .KwOwn,
+        "list" => .KwList,
+        "map" => .KwMap,
+        "option" => .KwOption,
+        "result" => .KwResult,
+        "tuple" => .KwTuple,
+        "future" => .KwFuture,
+        "stream" => .KwStream,
+        "error-context" => .KwErrorContext,
+        "u8" => .KwU8,
+        "u16" => .KwU16,
+        "u32" => .KwU32,
+        "u64" => .KwU64,
+        "s8" => .KwS8,
+        "s16" => .KwS16,
+        "s32" => .KwS32,
+        "s64" => .KwS64,
+        "f32" => .KwF32,
+        "f64" => .KwF64,
+        "bool" => .KwBool,
+        "char" => .KwChar,
+        "string" => .KwString,
+        "async" => .KwAsync,
+        "_" => .KwUnderscore,
+        _ => .Id,
+    }
+}
+
+/// Return true if `word` is a reserved WIT keyword that requires `%` escaping when used as an identifier.
+pub fn is_wit_keyword(word: str) -> bool {
+    classify_keyword(word) != .Id
+}
+
+/// Return true if `id` is a valid WIT kebab-case identifier (matching `wit_parser::validate_id`):
+/// - Non-empty `-`-separated segments; no empty segments (`""`, `"-a"`, `"a-"`, `"a--b"`).
+/// - First segment must start with an ASCII letter (`a-z` or `A-Z`).
+/// - Subsequent segments may start with an ASCII letter or digit.
+/// - Within each segment, all letters must share the same case (either all lowercase or all uppercase).
+/// - Only ASCII letters, ASCII digits, and `-` are allowed.
+pub fn validate_id(id: str) -> bool {
+    let n: u64 = id.len()
+    if n == 0u64 { return false }
+    let seg_idx: u64 = 0u64
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let at_end: bool = i == n || id.byte(i) == '-'
+        if at_end {
+            if i == seg_start { return false }
+            let first: u8 = id.byte(seg_start)
+            if seg_idx == 0u64 && !is_ascii_alpha(first) {
+                return false
+            }
+            // 0 = undecided, 1 = lowercase, 2 = uppercase
+            let case_mode: u8 = 0u8
+            let j: u64 = seg_start
+            while j < i {
+                let b: u8 = id.byte(j)
+                if b >= '0' && b <= '9' {
+                    // Digits allowed in either case mode.
+                } else if b >= 'a' && b <= 'z' {
+                    if case_mode == 2u8 { return false }
+                    case_mode = 1u8
+                } else if b >= 'A' && b <= 'Z' {
+                    if case_mode == 1u8 { return false }
+                    case_mode = 2u8
+                } else {
+                    return false
+                }
+                j += 1u64
+            }
+            seg_idx += 1u64
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Validate a WIT identifier and fail with a detailed `LexError` if invalid.
+pub fn check_valid_id(id: str, file: str, src: str, span: Span) fails { WitError } {
+    if !validate_id(id) {
+        fail wit_error_at(.LexError, "invalid WIT kebab-case identifier `${id}`", file, src, span.start, span.end)
+    }
+}
+
+/// Convert an ASCII identifier to lowercase for WIT strong-uniqueness comparison.
+/// Two kebab-case names collide in the Component Model if their ASCII-lowercased forms match
+/// (e.g. `foo-bar` and `FOO-bar` conflict).
+pub fn kebab_canonical(s: str) -> str {
+    let n: u64 = s.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Return true if two kebab-case identifiers are equivalent under WIT strong-uniqueness rules.
+pub fn kebab_canonical_eq(a: str, b: str) -> bool {
+    let na: u64 = a.len()
+    if na != b.len() { return false }
+    let i: u64 = 0u64
+    while i < na {
+        let ba: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        let la: u8 = if ba >= 'A' && ba <= 'Z' { ba + 32u8 } else { ba }
+        let lb: u8 = if bb >= 'A' && bb <= 'Z' { bb + 32u8 } else { bb }
+        if la != lb { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Scan and validate a quoted string literal starting at `start` (pointing at opening `"`).
+/// Returns the byte offset immediately after the closing `"`.
+priv fn scan_string_literal(file: str, src: str, start: u64) -> u64 fails { WitError } {
+    let n: u64 = src.len()
+    let i: u64 = start + 1u64
+    while i < n {
+        let b: u8 = src.byte(i)
+        if b == '"' {
+            return i + 1u64
+        }
+        if b == '\\' {
+            i += 1u64
+            if i >= n {
+                fail wit_error_at(.LexError, "unterminated escape in string literal", file, src, start, n)
+            }
+            let esc: u8 = src.byte(i)
+            if esc == '"' || esc == '\'' || esc == 't' || esc == 'n' || esc == 'r' || esc == '\\' {
+                i += 1u64
+            } else if esc == 'u' {
+                i += 1u64
+                if i >= n || src.byte(i) != '{' {
+                    fail wit_error_at(.LexError, "expected '{' after \\u escape in string literal", file, src, i, i + 1u64)
+                }
+                i += 1u64
+                let digits: u64 = 0u64
+                let val: u32 = 0u32
+                let last_us: bool = false
+                while i < n && src.byte(i) != '}' {
+                    let hb: u8 = src.byte(i)
+                    if hb == '_' {
+                        if digits == 0u64 {
+                            fail wit_error_at(.LexError, "invalid leading underscore in \\u{} escape", file, src, i, i + 1u64)
+                        }
+                        last_us = true
+                        i += 1u64
+                    } else if is_ascii_hex(hb) {
+                        last_us = false
+                        digits += 1u64
+                        if val > 0x10ffffu32 {
+                            fail wit_error_at(.LexError, "unicode escape value too large", file, src, start, i + 1u64)
+                        }
+                        val = (val * 16u32) + hex_val(hb).to_u32()
+                        i += 1u64
+                    } else {
+                        fail wit_error_at(.LexError, "invalid hex digit in \\u{} escape", file, src, i, i + 1u64)
+                    }
+                }
+                if i >= n || src.byte(i) != '}' {
+                    fail wit_error_at(.LexError, "unterminated \\u{} escape in string literal", file, src, start, n)
+                }
+                if digits == 0u64 || last_us {
+                    fail wit_error_at(.LexError, "malformed \\u{} escape in string literal", file, src, start, i + 1u64)
+                }
+                if val > 0x10ffffu32 || (val >= 0xd800u32 && val <= 0xdfffu32) {
+                    fail wit_error_at(.LexError, "invalid Unicode scalar value in \\u{} escape", file, src, start, i + 1u64)
+                }
+                i += 1u64
+            } else if is_ascii_hex(esc) {
+                i += 1u64
+                if i >= n || !is_ascii_hex(src.byte(i)) {
+                    fail wit_error_at(.LexError, "expected two hex digits in string byte escape", file, src, start, i)
+                }
+                i += 1u64
+            } else {
+                fail wit_error_at(.LexError, "invalid escape sequence in string literal", file, src, i - 1u64, i + 1u64)
+            }
+        } else if b < 0x20u8 || b == 0x7fu8 {
+            fail wit_error_at(.LexError, "unescaped control character in string literal", file, src, i, i + 1u64)
+        } else {
+            let (_, clen): (u32, u64) = decode_utf8_at(src, i)
+            i += clen
+        }
+    }
+    fail wit_error_at(.LexError, "unterminated string literal", file, src, start, n)
+}
+
+/// Decode a validated `TokenKind.StringLit` token span into its unescaped UTF-8 string value.
+pub fn decode_string_literal(file: str, src: str, span: Span) -> str fails { WitError } {
+    if span.end < span.start + 2u64 || span.end > src.len() {
+        fail wit_error_at(.LexError, "invalid string literal span", file, src, span.start, span.end)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(span.end - span.start)
+    let i: u64 = span.start + 1u64
+    let lim: u64 = span.end - 1u64
+    while i < lim {
+        let b: u8 = src.byte(i)
+        if b == '\\' {
+            i += 1u64
+            let esc: u8 = src.byte(i)
+            if esc == '"' {
+                out.push_byte('"')
+                i += 1u64
+            } else if esc == '\'' {
+                out.push_byte('\'')
+                i += 1u64
+            } else if esc == 't' {
+                out.push_byte('\t')
+                i += 1u64
+            } else if esc == 'n' {
+                out.push_byte('\n')
+                i += 1u64
+            } else if esc == 'r' {
+                out.push_byte('\r')
+                i += 1u64
+            } else if esc == '\\' {
+                out.push_byte('\\')
+                i += 1u64
+            } else if esc == 'u' {
+                i += 2u64 // skip `u{`
+                let val: u32 = 0u32
+                while i < lim && src.byte(i) != '}' {
+                    let hb: u8 = src.byte(i)
+                    if hb != '_' {
+                        val = (val * 16u32) + hex_val(hb).to_u32()
+                    }
+                    i += 1u64
+                }
+                i += 1u64 // skip `}`
+                push_utf8_scalar(mut out, val)
+            } else {
+                let hi: u8 = hex_val(esc)
+                let lo: u8 = hex_val(src.byte(i + 1u64))
+                out.push_byte((hi * 16u8) + lo)
+                i += 2u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    try { out.to_str()? } catch {
+        std.Malformed {} => fail wit_error_at(.LexError, "string literal escapes produced invalid UTF-8", file, src, span.start, span.end),
+    }
+}
+
+/// Tokenize WIT source text into a flat token vector ending with `TokenKind.Eof`.
+/// Regular comments (`//`, `/* ... */`) and whitespace are skipped; doc comments (`///`, `/** ... */`)
+/// are emitted as `TokenKind.DocComment` tokens.
+pub fn tokenize_named(file: str, src: str) -> Vec<Token> fails { WitError } {
+    validate_source_codepoints(file, src)?
+
+    let n: u64 = src.len()
+    let tokens: Vec<Token> = Vec.with_capacity<Token>((n / 4u64) + 4u64)
+    let i: u64 = 0u64
+
+    // Skip optional UTF-8 BOM (0xEF 0xBB 0xBF) at start of file.
+    if n >= 3u64 && src.byte(0u64) == 0xefu8 && src.byte(1u64) == 0xbbu8 && src.byte(2u64) == 0xbfu8 {
+        i = 3u64
+    }
+
+    while i < n {
+        let b: u8 = src.byte(i)
+
+        // Whitespace (space, tab, LF, CR)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1u64
+            continue
+        }
+
+        // Slash: `//`, `///`, `/* ... */`, `/** ... */`, or `/`
+        if b == '/' {
+            if i + 1u64 < n && src.byte(i + 1u64) == '/' {
+                let start: u64 = i
+                // `///` is a doc comment (unless `////` which is treated as regular comment or doc?
+                // In WIT, `///` starts a doc comment; `//` without third `/` is a regular comment).
+                let is_doc: bool = i + 2u64 < n && src.byte(i + 2u64) == '/' && !(i + 3u64 < n && src.byte(i + 3u64) == '/')
+                i += 2u64
+                while i < n && src.byte(i) != '\n' {
+                    i += 1u64
+                }
+                let end_pos: u64 = if i > start && src.byte(i - 1u64) == '\r' { i - 1u64 } else { i }
+                if is_doc {
+                    tokens.push(Token { kind: .DocComment, span: Span.new(start, end_pos) })
+                }
+                if i < n && src.byte(i) == '\n' {
+                    i += 1u64
+                }
+                continue
+            }
+            if i + 1u64 < n && src.byte(i + 1u64) == '*' {
+                let start: u64 = i
+                // `/** ... */` is a block doc comment when not empty `/**/` and not `/***`.
+                let is_doc: bool = i + 2u64 < n
+                    && src.byte(i + 2u64) == '*'
+                    && !(i + 3u64 < n && src.byte(i + 3u64) == '/')
+                i += 2u64
+                let depth: u64 = 1u64
+                while depth > 0u64 {
+                    if i >= n {
+                        fail wit_error_at(.LexError, "unterminated block comment", file, src, start, n)
+                    }
+                    if src.byte(i) == '/' && i + 1u64 < n && src.byte(i + 1u64) == '*' {
+                        depth += 1u64
+                        if depth > MAX_DEPTH {
+                            fail wit_error_at(.DepthLimitExceeded, "block comment nesting depth exceeds limit (64)", file, src, i, i + 2u64)
+                        }
+                        i += 2u64
+                    } else if src.byte(i) == '*' && i + 1u64 < n && src.byte(i + 1u64) == '/' {
+                        depth -= 1u64
+                        i += 2u64
+                    } else {
+                        let (_, clen): (u32, u64) = decode_utf8_at(src, i)
+                        i += clen
+                    }
+                }
+                if is_doc {
+                    tokens.push(Token { kind: .DocComment, span: Span.new(start, i) })
+                }
+                continue
+            }
+            tokens.push(Token { kind: .Slash, span: Span.new(i, i + 1u64) })
+            i += 1u64
+            continue
+        }
+
+        // Single-byte and two-byte punctuation
+        if b == '=' {
+            tokens.push(Token { kind: .Equals, span: Span.new(i, i + 1u64) })
+            i += 1u64
+            continue
+        }
+        if b == ',' {
+            tokens.push(Token { kind: .Comma, span: Span.new(i, i + 1u64) })
+            i += 1u64
+            continue
+        }
+        if b == ':' {
+            tokens.push(Token { kind: .Colon, span: Span.new(i, i + 1u64) })
+            i += 1u64
+            continue
+        }
+        if b == '.' {
+            tokens.push(Token { kind: .Period, span: Span.new(i, i + 1u64) })
+            i += 1u64
+            continue
+        }
+        if b == ';' {
+            tokens.push(Token { kind: .Semicolon, span: Span.new(i, i + 1u64) })
+            i += 1u64
+            continue
+        }
+        if b == '(' {
+            tokens.push(Token { kind: .LParen, span: Span.new(i, i + 1u64) })
+            i += 1u64
+            continue
+        }
+        if b == ')' {
+            tokens.push(Token { kind: .RParen, span: Span.new(i, i + 1u64) })
+            i += 1u64
+            continue
+        }
+        if b == '{' {
+            tokens.push(Token { kind: .LBrace, span: Span.new(i, i + 1u64) })
+            i += 1u64
+            continue
+        }
+        if b == '}' {
+            tokens.push(Token { kind: .RBrace, span: Span.new(i, i + 1u64) })
+            i += 1u64
+            continue
+        }
+        if b == '<' {
+            tokens.push(Token { kind: .Lt, span: Span.new(i, i + 1u64) })
+            i += 1u64
+            continue
+        }
+        if b == '>' {
+            tokens.push(Token { kind: .Gt, span: Span.new(i, i + 1u64) })
+            i += 1u64
+            continue
+        }
+        if b == '*' {
+            tokens.push(Token { kind: .Star, span: Span.new(i, i + 1u64) })
+            i += 1u64
+            continue
+        }
+        if b == '@' {
+            tokens.push(Token { kind: .At, span: Span.new(i, i + 1u64) })
+            i += 1u64
+            continue
+        }
+        if b == '+' {
+            tokens.push(Token { kind: .Plus, span: Span.new(i, i + 1u64) })
+            i += 1u64
+            continue
+        }
+        if b == '-' {
+            if i + 1u64 < n && src.byte(i + 1u64) == '>' {
+                tokens.push(Token { kind: .RArrow, span: Span.new(i, i + 2u64) })
+                i += 2u64
+            } else {
+                tokens.push(Token { kind: .Minus, span: Span.new(i, i + 1u64) })
+                i += 1u64
+            }
+            continue
+        }
+
+        // String literal
+        if b == '"' {
+            let end_pos: u64 = scan_string_literal(file, src, i)?
+            tokens.push(Token { kind: .StringLit, span: Span.new(i, end_pos) })
+            i = end_pos
+            continue
+        }
+
+        // Explicit identifier `%keyword` / `%id`
+        if b == '%' {
+            let start: u64 = i
+            i += 1u64
+            if i < n && (is_ident_start_byte(src.byte(i)) || src.byte(i) == '-') {
+                i += 1u64
+                while i < n && is_ident_continue_byte(src.byte(i)) {
+                    i += 1u64
+                }
+            }
+            tokens.push(Token { kind: .ExplicitId, span: Span.new(start, i) })
+            continue
+        }
+
+        // Integer literal
+        if is_ascii_digit(b) {
+            let start: u64 = i
+            i += 1u64
+            while i < n && is_ascii_digit(src.byte(i)) {
+                i += 1u64
+            }
+            tokens.push(Token { kind: .Integer, span: Span.new(start, i) })
+            continue
+        }
+
+        // Identifier or keyword
+        if is_ident_start_byte(b) {
+            let start: u64 = i
+            i += 1u64
+            while i < n && is_ident_continue_byte(src.byte(i)) {
+                i += 1u64
+            }
+            let word: view str = src[start..i]
+            let kind: TokenKind = classify_keyword(word)
+            tokens.push(Token { kind, span: Span.new(start, i) })
+            continue
+        }
+
+        // Any other character (including unexpected non-ASCII outside comments/strings)
+        let (_, clen): (u32, u64) = decode_utf8_at(src, i)
+        fail wit_error_at(.LexError, "unexpected character in WIT source", file, src, i, i + clen)
+    }
+
+    tokens.push(Token { kind: .Eof, span: Span.new(n, n) })
+    tokens
+}
+
+/// Tokenize a WIT source string with an empty filename.
+pub fn tokenize(src: str) -> Vec<Token> fails { WitError } {
+    tokenize_named("", src)?
+}

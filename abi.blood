@@ -1,0 +1,649 @@
+/// WebAssembly Component Model Canonical ABI layout (`SizeAlign`, `Alignment`, `ArchitectureSize`)
+/// and core Wasm flat signature lowering (`WasmType`, `AbiVariant`, `WasmSignature`).
+/// Faithful port of `wasm-tools/crates/wit-parser/src/sizealign.rs` and `abi.rs`.
+namespace wit_parser
+
+/// Architecture-independent or pointer-dependent alignment in bytes.
+@derive(Copy, Eq, Show)
+pub enum Alignment {
+    /// 4-byte aligned on wasm32, 8-byte aligned on wasm64.
+    Pointer,
+    /// Fixed byte alignment (power of two: 1, 2, 4, 8; or `std.u64.MAX` for raw resources).
+    Bytes(u64),
+}
+
+/// 1-byte default alignment.
+pub fn Alignment.one() -> Alignment {
+    .Bytes(1u64)
+}
+
+/// Concrete byte alignment on wasm32 (`Pointer` -> 4).
+pub fn Alignment.align_wasm32(a: Alignment) -> u64 {
+    match a {
+        .Pointer => 4u64,
+        .Bytes(b) => b,
+    }
+}
+
+/// Concrete byte alignment on wasm64 (`Pointer` -> 8).
+pub fn Alignment.align_wasm64(a: Alignment) -> u64 {
+    match a {
+        .Pointer => 8u64,
+        .Bytes(b) => b,
+    }
+}
+
+/// Ordering: `Bytes(1) < Bytes(2) < Bytes(4) < Pointer < Bytes(8)`.
+pub fn Alignment.compare(a: Alignment, b: Alignment) -> Ordering {
+    match (a, b) {
+        (.Pointer, .Pointer) => .Equal,
+        (.Pointer, .Bytes(n)) => if n > 4u64 { .Less } else { .Greater },
+        (.Bytes(n), .Pointer) => if n > 4u64 { .Greater } else { .Less },
+        (.Bytes(x), .Bytes(y)) => if x < y { .Less } else if x > y { .Greater } else { .Equal },
+    }
+}
+
+/// Return the stricter of two alignments.
+pub fn Alignment.max(a: Alignment, b: Alignment) -> Alignment {
+    if Alignment.compare(a, b) == .Less { b } else { a }
+}
+
+/// Format an alignment expression using `ptrsize_expr` for pointer alignment.
+pub fn Alignment.format(a: Alignment, ptrsize_expr: str) -> str {
+    match a {
+        .Pointer => ptrsize_expr.clone(),
+        .Bytes(b) => "${b}",
+    }
+}
+
+/// Architecture-parametric byte size or offset: `bytes + pointers * sizeof(ptr)`.
+@derive(Copy, Eq, Show)
+pub struct ArchitectureSize {
+    pub bytes: u64,
+    pub pointers: u64,
+}
+
+/// Zero size/offset (`0 bytes, 0 pointers`).
+pub fn ArchitectureSize.zero() -> ArchitectureSize {
+    ArchitectureSize { bytes: 0u64, pointers: 0u64 }
+}
+
+/// Construct an `ArchitectureSize` from constant `bytes` and `pointers` count.
+pub fn ArchitectureSize.new(bytes: u64, pointers: u64) -> ArchitectureSize {
+    ArchitectureSize { bytes, pointers }
+}
+
+/// Convert an `Alignment` to its equivalent `ArchitectureSize`.
+pub fn ArchitectureSize.from_align(a: Alignment) -> ArchitectureSize {
+    match a {
+        .Pointer => ArchitectureSize { bytes: 0u64, pointers: 1u64 },
+        .Bytes(b) => ArchitectureSize { bytes: b, pointers: 0u64 },
+    }
+}
+
+/// Add two `ArchitectureSize` values component-wise.
+pub fn ArchitectureSize.add(a: ArchitectureSize, b: ArchitectureSize) -> ArchitectureSize {
+    ArchitectureSize { bytes: a.bytes + b.bytes, pointers: a.pointers + b.pointers }
+}
+
+/// Add `b` constant bytes to `a`.
+pub fn ArchitectureSize.add_bytes(a: ArchitectureSize, b: u64) -> ArchitectureSize {
+    ArchitectureSize { bytes: a.bytes + b, pointers: a.pointers }
+}
+
+/// Concrete byte size on wasm32 (`bytes + pointers * 4`).
+pub fn ArchitectureSize.size_wasm32(a: ArchitectureSize) -> u64 {
+    a.bytes + (a.pointers * 4u64)
+}
+
+/// Concrete byte size on wasm64 (`bytes + pointers * 8`).
+pub fn ArchitectureSize.size_wasm64(a: ArchitectureSize) -> u64 {
+    a.bytes + (a.pointers * 8u64)
+}
+
+/// Return true if both `bytes == 0` and `pointers == 0`.
+pub fn ArchitectureSize.is_empty(a: ArchitectureSize) -> bool {
+    a.bytes == 0u64 && a.pointers == 0u64
+}
+
+/// Compute the smallest `ArchitectureSize` that is `>= a` and `>= b` on both wasm32 and wasm64.
+pub fn ArchitectureSize.max(a: ArchitectureSize, b: ArchitectureSize) -> ArchitectureSize {
+    let a32: u64 = a.size_wasm32()
+    let a64: u64 = a.size_wasm64()
+    let b32: u64 = b.size_wasm32()
+    let b64: u64 = b.size_wasm64()
+    if a32 >= b32 && a64 >= b64 {
+        a
+    } else if a32 <= b32 && a64 <= b64 {
+        b
+    } else {
+        let max32: u64 = if a32 > b32 { a32 } else { b32 }
+        let max64: u64 = if a64 > b64 { a64 } else { b64 }
+        let new32: u64 = align_to(max32, 4u64)
+        let new64: u64 = align_to(max64, 8u64)
+        ArchitectureSize.new((new32 + new32) - new64, (new64 - new32) / 4u64)
+    }
+}
+
+/// Format an `ArchitectureSize` as an expression parameterized by `ptrsize_expr`.
+pub fn ArchitectureSize.format(a: ArchitectureSize, ptrsize_expr: str) -> str {
+    if a.pointers != 0u64 {
+        if a.bytes > 0u64 {
+            "(${a.bytes}+${a.pointers}*${ptrsize_expr})"
+        } else if a.pointers == 1u64 {
+            ptrsize_expr.clone()
+        } else {
+            "(${a.pointers}*${ptrsize_expr})"
+        }
+    } else {
+        "${a.bytes}"
+    }
+}
+
+/// Round `val` up to the next multiple of power-of-two `align`.
+@overflow(wrap)
+pub fn align_to(val: u64, align: u64) -> u64 {
+    if align <= 1u64 { return val }
+    (val + align - 1u64) & ~(align - 1u64)
+}
+
+/// Increase `val` to a multiple of `align` across both wasm32 and wasm64 pointer layouts
+/// (exact port of `sizealign::align_to_arch`).
+pub fn align_to_arch(val: ArchitectureSize, align: Alignment) -> ArchitectureSize {
+    match align {
+        .Pointer => {
+            let new32: u64 = align_to(val.bytes, 4u64)
+            if new32 != align_to(new32, 8u64) {
+                ArchitectureSize.new(new32 - 4u64, val.pointers + 1u64)
+            } else {
+                ArchitectureSize.new(new32, val.pointers)
+            }
+        }
+        .Bytes(align_bytes) => {
+            if align_bytes > 4u64 && (val.pointers & 1u64) != 0u64 {
+                let new_bytes: u64 = align_to(val.bytes, align_bytes)
+                if (new_bytes - val.bytes) >= 4u64 {
+                    ArchitectureSize.new(new_bytes - 8u64, val.pointers + 1u64)
+                } else {
+                    ArchitectureSize.new(new_bytes + 8u64, val.pointers - 1u64)
+                }
+            } else {
+                ArchitectureSize.new(align_to(val.bytes, align_bytes), val.pointers)
+            }
+        }
+    }
+}
+
+/// Computed size and alignment of a single WIT element or composite type.
+@derive(Copy, Eq, Show)
+pub struct ElementInfo {
+    pub size: ArchitectureSize,
+    pub align: Alignment,
+}
+
+/// Construct an `ElementInfo` whose size equals its alignment.
+pub fn ElementInfo.from_align(a: Alignment) -> ElementInfo {
+    ElementInfo { size: ArchitectureSize.from_align(a), align: a }
+}
+
+priv fn int_size_align(i: Int) -> ElementInfo {
+    match i {
+        .U8 => ElementInfo.from_align(.Bytes(1u64)),
+        .U16 => ElementInfo.from_align(.Bytes(2u64)),
+        .U32 => ElementInfo.from_align(.Bytes(4u64)),
+        .U64 => ElementInfo.from_align(.Bytes(8u64)),
+    }
+}
+
+/// Precomputed Canonical ABI size and alignment table for all `TypeDef`s in a `Resolve`.
+pub struct SizeAlign {
+    pub map: Vec<ElementInfo>,
+}
+
+/// Create an empty `SizeAlign` table.
+pub fn SizeAlign.new() -> SizeAlign {
+    SizeAlign { map: [] }
+}
+
+/// Compute `SizeAlign` for all types in `r` in one call.
+pub fn SizeAlign.from_resolve(r: Resolve, world: Option<WorldId>) -> SizeAlign fails { WitError } {
+    let sa: SizeAlign = SizeAlign.new()
+    sa.fill(r, world)?
+    sa
+}
+
+/// Fill `sa` with size and alignment of every type in `r` (optionally scoped to `world` so
+/// `borrow<R>` of exported resources uses `Alignment.Pointer`).
+pub fn SizeAlign.fill(mut sa: SizeAlign, r: Resolve, world: Option<WorldId>) fails { WitError } {
+    sa.map.clear()
+    let n: u64 = r.types.len()
+    let i: u64 = 0u64
+    while i < n {
+        let info: ElementInfo = sa.calculate(r, world, r.types[i])?
+        sa.map.push(info)
+        i += 1u64
+    }
+}
+
+/// Fill `sa` scoped to a specific `WorldId`.
+pub fn SizeAlign.fill_for_world(mut sa: SizeAlign, r: Resolve, world: WorldId) fails { WitError } {
+    sa.fill(r, .Some(world))?
+}
+
+priv fn SizeAlign.calculate(sa: SizeAlign, r: Resolve, world: Option<WorldId>, td: TypeDef) -> ElementInfo fails { WitError } {
+    match td.kind {
+        .Type(t) => ElementInfo { size: sa.size(t), align: sa.align(t) },
+        .FixedLengthList { ty, size } => {
+            let fa: Alignment = sa.align(ty)
+            let fs: ArchitectureSize = sa.size(ty)
+            let cnt: u64 = size.to_u64()
+            let bytes: u64 = try { fs.bytes.checked_mul(cnt)? } catch {
+                std.Overflow {} => fail wit_error_simple(.AbiOverflow, "size of fixed-length list of ${size} elements overflows u64"),
+            }
+            let ptrs: u64 = try { fs.pointers.checked_mul(cnt)? } catch {
+                std.Overflow {} => fail wit_error_simple(.AbiOverflow, "pointer count of fixed-length list of ${size} elements overflows u64"),
+            }
+            ElementInfo { size: ArchitectureSize.new(bytes, ptrs), align: fa }
+        }
+        .List(_) => ElementInfo { size: ArchitectureSize.new(0u64, 2u64), align: .Pointer },
+        .Map { .. } => ElementInfo { size: ArchitectureSize.new(0u64, 2u64), align: .Pointer },
+        .Record(rec) => {
+            let tys: Vec<Type> = Vec.with_capacity<Type>(rec.fields.len())
+            for f in rec.fields { tys.push(f.ty) }
+            sa.record(tys.view_of())
+        }
+        .Tuple(tup) => sa.record(tup.types.view_of()),
+        .Flags(fl) => match fl.repr() {
+            .U8 => int_size_align(.U8),
+            .U16 => int_size_align(.U16),
+            .U32(n) => ElementInfo { size: ArchitectureSize.new(n * 4u64, 0u64), align: .Bytes(4u64) },
+        },
+        .Variant(v) => {
+            let cases: Vec<Option<Type>> = Vec.with_capacity<Option<Type>>(v.cases.len())
+            for c in v.cases { cases.push(c.ty) }
+            sa.variant(v.tag(), cases.view_of())
+        }
+        .Enum(e) => {
+            let empty: Vec<Option<Type>> = []
+            sa.variant(e.tag(), empty.view_of())
+        }
+        .Option(t) => {
+            let cases: Vec<Option<Type>> = []
+            cases.push(.Some(t))
+            sa.variant(.U8, cases.view_of())
+        }
+        .Result(res) => {
+            let cases: Vec<Option<Type>> = []
+            cases.push(res.ok)
+            cases.push(res.err)
+            sa.variant(.U8, cases.view_of())
+        }
+        .Handle(h) => match h {
+            .Borrow(id) => {
+                let is_rep: bool = match world {
+                    .Some(wid) => r.borrow_is_rep(wid, id),
+                    .None => false,
+                }
+                if is_rep {
+                    ElementInfo.from_align(.Pointer)
+                } else {
+                    int_size_align(.U32)
+                }
+            }
+            .Own(_) => int_size_align(.U32),
+        },
+        .Future(_) | .Stream(_) => int_size_align(.U32),
+        .Resource => ElementInfo {
+            size: ArchitectureSize.new(std.u64.MAX, 0u64),
+            align: .Bytes(std.u64.MAX),
+        },
+        .Unknown => fail wit_error_simple(.ValidationError, "cannot compute ABI layout of unresolved Unknown type"),
+    }
+}
+
+/// Return the Canonical ABI `ArchitectureSize` of `ty`.
+pub fn SizeAlign.size(sa: SizeAlign, ty: Type) -> ArchitectureSize {
+    match ty {
+        .Bool | .U8 | .S8 => ArchitectureSize.new(1u64, 0u64),
+        .U16 | .S16 => ArchitectureSize.new(2u64, 0u64),
+        .U32 | .S32 | .F32 | .Char | .ErrorContext => ArchitectureSize.new(4u64, 0u64),
+        .U64 | .S64 | .F64 => ArchitectureSize.new(8u64, 0u64),
+        .String => ArchitectureSize.new(0u64, 2u64),
+        .Id(id) => if id.index < sa.map.len() { sa.map[id.index].size } else { ArchitectureSize.zero() },
+    }
+}
+
+/// Return the Canonical ABI `Alignment` of `ty`.
+pub fn SizeAlign.align(sa: SizeAlign, ty: Type) -> Alignment {
+    match ty {
+        .Bool | .U8 | .S8 => .Bytes(1u64),
+        .U16 | .S16 => .Bytes(2u64),
+        .U32 | .S32 | .F32 | .Char | .ErrorContext => .Bytes(4u64),
+        .U64 | .S64 | .F64 => .Bytes(8u64),
+        .String => .Pointer,
+        .Id(id) => if id.index < sa.map.len() { sa.map[id.index].align } else { .Bytes(1u64) },
+    }
+}
+
+/// Convenience: concrete byte size of `ty` on wasm32.
+pub fn SizeAlign.size_wasm32(sa: SizeAlign, ty: Type) -> u64 {
+    sa.size(ty).size_wasm32()
+}
+
+/// Convenience: concrete byte size of `ty` on wasm64.
+pub fn SizeAlign.size_wasm64(sa: SizeAlign, ty: Type) -> u64 {
+    sa.size(ty).size_wasm64()
+}
+
+/// Convenience: concrete byte alignment of `ty` on wasm32.
+pub fn SizeAlign.align_wasm32(sa: SizeAlign, ty: Type) -> u64 {
+    sa.align(ty).align_wasm32()
+}
+
+/// Convenience: concrete byte alignment of `ty` on wasm64.
+pub fn SizeAlign.align_wasm64(sa: SizeAlign, ty: Type) -> u64 {
+    sa.align(ty).align_wasm64()
+}
+
+/// Compute the Canonical ABI byte offset of each field/element in `types`.
+pub fn SizeAlign.field_offsets(sa: SizeAlign, types: [Type]) -> Vec<ArchitectureSize> {
+    let out: Vec<ArchitectureSize> = Vec.with_capacity<ArchitectureSize>(types.len())
+    let cur: ArchitectureSize = ArchitectureSize.zero()
+    for ty in types {
+        let off: ArchitectureSize = align_to_arch(cur, sa.align(ty))
+        cur = off.add(sa.size(ty))
+        out.push(off)
+    }
+    out
+}
+
+/// Compute `(field_name, offset)` pairs for every field of a `Record`.
+pub fn SizeAlign.record_field_offsets(sa: SizeAlign, rec: Record) -> Vec<(str, ArchitectureSize)> {
+    let out: Vec<(str, ArchitectureSize)> = Vec.with_capacity<(str, ArchitectureSize)>(rec.fields.len())
+    let cur: ArchitectureSize = ArchitectureSize.zero()
+    for f in rec.fields {
+        let off: ArchitectureSize = align_to_arch(cur, sa.align(f.ty))
+        cur = off.add(sa.size(f.ty))
+        out.push((f.name.clone(), off))
+    }
+    out
+}
+
+/// Compute the payload byte offset after the discriminant `tag` for `cases`.
+pub fn SizeAlign.payload_offset(sa: SizeAlign, tag: Int, cases: [Option<Type>]) -> ArchitectureSize {
+    let max_align: Alignment = Alignment.one()
+    for opt in cases {
+        if opt is .Some(ty) {
+            max_align = Alignment.max(max_align, sa.align(ty))
+        }
+    }
+    let tag_size: ArchitectureSize = int_size_align(tag).size
+    align_to_arch(tag_size, max_align)
+}
+
+/// Convenience: compute the payload byte offset of a `Variant`.
+pub fn SizeAlign.variant_payload_offset(sa: SizeAlign, v: Variant) -> ArchitectureSize {
+    let cases: Vec<Option<Type>> = Vec.with_capacity<Option<Type>>(v.cases.len())
+    for c in v.cases { cases.push(c.ty) }
+    sa.payload_offset(v.tag(), cases.view_of())
+}
+
+/// Compute the total `ElementInfo` (size and alignment) of a record/tuple/param list.
+pub fn SizeAlign.record(sa: SizeAlign, types: [Type]) -> ElementInfo {
+    let size: ArchitectureSize = ArchitectureSize.zero()
+    let align: Alignment = Alignment.one()
+    for ty in types {
+        let fs: ArchitectureSize = sa.size(ty)
+        let fa: Alignment = sa.align(ty)
+        size = align_to_arch(size, fa).add(fs)
+        align = Alignment.max(align, fa)
+    }
+    ElementInfo { size: align_to_arch(size, align), align }
+}
+
+/// Compute the total `ElementInfo` (size and alignment) of a variant/enum/option/result.
+pub fn SizeAlign.variant(sa: SizeAlign, tag: Int, cases: [Option<Type>]) -> ElementInfo {
+    let dinfo: ElementInfo = int_size_align(tag)
+    let case_size: ArchitectureSize = ArchitectureSize.zero()
+    let case_align: Alignment = Alignment.one()
+    for opt in cases {
+        if opt is .Some(ty) {
+            case_size = ArchitectureSize.max(case_size, sa.size(ty))
+            case_align = Alignment.max(case_align, sa.align(ty))
+        }
+    }
+    let align: Alignment = Alignment.max(dinfo.align, case_align)
+    let discrim_aligned: ArchitectureSize = align_to_arch(dinfo.size, case_align)
+    let total: ArchitectureSize = discrim_aligned.add(case_size)
+    ElementInfo { size: align_to_arch(total, align), align }
+}
+
+// ---------------------------------------------------------------------------
+// Core WebAssembly Flat Signature Lowering (`abi.rs`)
+// ---------------------------------------------------------------------------
+
+/// Core WebAssembly scalar value type used during Canonical ABI flattening.
+@derive(Copy, Eq, Show)
+pub enum WasmType {
+    I32,
+    I64,
+    F32,
+    F64,
+    Pointer,
+    PointerOrI64,
+    Length,
+}
+
+/// Direction and sync/async flavor of a Canonical ABI signature.
+@derive(Copy, Eq, Show)
+pub enum AbiVariant {
+    GuestImport,
+    GuestExport,
+    GuestImportAsync,
+    GuestExportAsync,
+    GuestExportAsyncStackful,
+}
+
+/// Core WebAssembly signature derived from a WIT `Function` via Canonical ABI flattening.
+@derive(Eq, Show)
+pub struct WasmSignature {
+    pub params: Vec<WasmType>,
+    pub results: Vec<WasmType>,
+    pub indirect_params: bool,
+    pub retptr: bool,
+}
+
+pub const MAX_FLAT_PARAMS: u64 = 16u64
+pub const MAX_FLAT_ASYNC_PARAMS: u64 = 4u64
+pub const MAX_FLAT_RESULTS: u64 = 1u64
+
+priv fn join_wasm_type(a: WasmType, b: WasmType) -> WasmType {
+    if a == b { return a }
+    match (a, b) {
+        (.I32, .F32) | (.F32, .I32) => .I32,
+        (.Length, .I32) | (.Length, .F32) | (.I32, .Length) | (.F32, .Length) => .Length,
+        (.Length, .I64) | (.Length, .F64) | (.I64, .Length) | (.F64, .Length) => .I64,
+        (.Pointer, .I32) | (.Pointer, .F32) | (.Pointer, .Length)
+        | (.I32, .Pointer) | (.F32, .Pointer) | (.Length, .Pointer) => .Pointer,
+        (.Pointer, .I64) | (.Pointer, .F64) | (.I64, .Pointer) | (.F64, .Pointer) => .PointerOrI64,
+        (.PointerOrI64, _) | (_, .PointerOrI64) => .PointerOrI64,
+        _ => .I64,
+    }
+}
+
+priv fn int_to_wasm_type(i: Int) -> WasmType {
+    match i {
+        .U8 | .U16 | .U32 => .I32,
+        .U64 => .I64,
+    }
+}
+
+/// Push flattened core Wasm types for `ty` into `out` up to capacity `max_len`.
+/// Returns `false` if flattening overflows `max_len`.
+priv fn push_flat_type(r: Resolve, world: Option<WorldId>, ty: Type, max_len: u64, mut out: Vec<WasmType>) -> bool {
+    match ty {
+        .Bool | .S8 | .U8 | .S16 | .U16 | .S32 | .U32 | .Char | .ErrorContext => push_capped(mut out, max_len, .I32),
+        .U64 | .S64 => push_capped(mut out, max_len, .I64),
+        .F32 => push_capped(mut out, max_len, .F32),
+        .F64 => push_capped(mut out, max_len, .F64),
+        .String => push_capped(mut out, max_len, .Pointer) && push_capped(mut out, max_len, .Length),
+        .Id(id) => {
+            if id.index >= r.types.len() { return false }
+            match r.types[id.index].kind {
+                .Type(t) => push_flat_type(r, world, t, max_len, mut out),
+                .Handle(.Own(_)) | .Future(_) | .Stream(_) => push_capped(mut out, max_len, .I32),
+                .Handle(.Borrow(rid)) => {
+                    let is_rep: bool = match world {
+                        .Some(wid) => r.borrow_is_rep(wid, rid),
+                        .None => false,
+                    }
+                    push_capped(mut out, max_len, if is_rep { .Pointer } else { .I32 })
+                }
+                .Resource | .Unknown => false,
+                .Record(rec) => {
+                    for f in rec.fields {
+                        if !push_flat_type(r, world, f.ty, max_len, mut out) { return false }
+                    }
+                    true
+                }
+                .Tuple(tup) => {
+                    for t in tup.types {
+                        if !push_flat_type(r, world, t, max_len, mut out) { return false }
+                    }
+                    true
+                }
+                .Flags(fl) => {
+                    let cnt: u64 = fl.repr().count()
+                    let k: u64 = 0u64
+                    while k < cnt {
+                        if !push_capped(mut out, max_len, .I32) { return false }
+                        k += 1u64
+                    }
+                    true
+                }
+                .List(_) | .Map { .. } => push_capped(mut out, max_len, .Pointer) && push_capped(mut out, max_len, .Length),
+                .FixedLengthList { ty: inner, size } => {
+                    let k: u64 = 0u64
+                    let lim: u64 = size.to_u64()
+                    while k < lim {
+                        if !push_flat_type(r, world, inner, max_len, mut out) { return false }
+                        k += 1u64
+                    }
+                    true
+                }
+                .Enum(e) => push_capped(mut out, max_len, int_to_wasm_type(e.tag())),
+                .Variant(v) => {
+                    if !push_capped(mut out, max_len, int_to_wasm_type(v.tag())) { return false }
+                    let cases: Vec<Option<Type>> = []
+                    for c in v.cases { cases.push(c.ty) }
+                    push_flat_variants(r, world, cases.view_of(), max_len, mut out)
+                }
+                .Option(t) => {
+                    if !push_capped(mut out, max_len, .I32) { return false }
+                    let cases: Vec<Option<Type>> = []
+                    cases.push(.None)
+                    cases.push(.Some(t))
+                    push_flat_variants(r, world, cases.view_of(), max_len, mut out)
+                }
+                .Result(res) => {
+                    if !push_capped(mut out, max_len, .I32) { return false }
+                    let cases: Vec<Option<Type>> = []
+                    cases.push(res.ok)
+                    cases.push(res.err)
+                    push_flat_variants(r, world, cases.view_of(), max_len, mut out)
+                }
+            }
+        }
+    }
+}
+
+priv fn push_capped(mut out: Vec<WasmType>, max_len: u64, wt: WasmType) -> bool {
+    if out.len() >= max_len { return false }
+    out.push(wt)
+    true
+}
+
+priv fn push_flat_variants(r: Resolve, world: Option<WorldId>, cases: [Option<Type>], max_len: u64, mut out: Vec<WasmType>) -> bool {
+    let start: u64 = out.len()
+    let rem: u64 = if max_len >= start { max_len - start } else { 0u64 }
+    let tmp: Vec<WasmType> = []
+    for opt in cases {
+        if opt is .Some(ty) {
+            tmp.clear()
+            if !push_flat_type(r, world, ty, rem, mut tmp) {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < tmp.len() {
+                let dst: u64 = start + i
+                if dst < out.len() {
+                    out[dst] = join_wasm_type(out[dst], tmp[i])
+                } else if out.len() >= max_len {
+                    return false
+                } else {
+                    out.push(tmp[i])
+                }
+                i += 1u64
+            }
+        }
+    }
+    true
+}
+
+/// Lower a resolved WIT `Function` to its core WebAssembly `WasmSignature` per Canonical ABI rules.
+pub fn Resolve.wasm_signature(r: Resolve, world: Option<WorldId>, variant: AbiVariant, func: Function) -> WasmSignature {
+    let max_p: u64 = match variant {
+        .GuestImportAsync => MAX_FLAT_ASYNC_PARAMS,
+        _ => MAX_FLAT_PARAMS,
+    }
+    let params: Vec<WasmType> = []
+    let ok: bool = for p in func.params {
+        if !push_flat_type(r, world, p.ty, max_p, mut params) {
+            break false
+        }
+    } else {
+        true
+    }
+    let indirect_params: bool = !ok
+    if indirect_params {
+        params.clear()
+        params.push(.Pointer)
+    }
+
+    let results: Vec<WasmType> = []
+    let retptr: bool = false
+    let res_types: Vec<Type> = func.results.types()
+    match variant {
+        .GuestImport | .GuestExport => {
+            let rok: bool = for rt in res_types {
+                if !push_flat_type(r, world, rt, MAX_FLAT_RESULTS, mut results) {
+                    break false
+                }
+            } else {
+                true
+            }
+            retptr = !rok
+            if retptr {
+                results.clear()
+                match variant {
+                    .GuestImport => params.push(.Pointer),
+                    .GuestExport => results.push(.Pointer),
+                    _ => (),
+                }
+            }
+        }
+        .GuestImportAsync => {
+            if !res_types.is_empty() {
+                params.push(.Pointer)
+                retptr = true
+            }
+            results.push(.I32)
+        }
+        .GuestExportAsync => {
+            results.push(.I32)
+        }
+        .GuestExportAsyncStackful => (),
+    }
+
+    WasmSignature { params, results, indirect_params, retptr }
+}

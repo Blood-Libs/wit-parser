@@ -1,0 +1,679 @@
+/// Deep resolver & semantic validation test suite for `wit_parser`.
+/// Ports real WASI specifications (`wasi:clocks`, `wasi:io`, `wasi:http`, `wasi:filesystem`)
+/// and upstream `wasm-tools/crates/wit-parser/tests/ui/` positive and `parse-fail` negative fixtures.
+namespace wit_parser
+
+// ---------------------------------------------------------------------------
+// 1. Real WASI Cross-Package Suite (`wasi:clocks` + `wasi:io` + `wasi:http`)
+// ---------------------------------------------------------------------------
+
+test "resolve: full multi-package wasi:clocks + wasi:io + wasi:http@0.2.0" {
+    let clocks_wit: str = """
+package wasi:clocks@0.2.0;
+
+@since(version = 0.2.0)
+interface monotonic-clock {
+    /// An instant in time, in nanoseconds.
+    type instant = u64;
+    /// A duration of time, in nanoseconds.
+    type duration = u64;
+    now: func() -> instant;
+    resolution: func() -> duration;
+}
+
+@since(version = 0.2.0)
+interface wall-clock {
+    record datetime {
+        seconds: u64,
+        nanoseconds: u32,
+    }
+    now: func() -> datetime;
+    resolution: func() -> datetime;
+}
+"""
+
+    let io_wit: str = """
+package wasi:io@0.2.0;
+
+@since(version = 0.2.0)
+interface error {
+    resource error {
+        to-debug-string: func() -> string;
+    }
+}
+
+@since(version = 0.2.0)
+interface poll {
+    resource pollable {
+        ready: func() -> bool;
+        block: func();
+    }
+    poll: func(in-list: list<borrow<pollable>>) -> list<u32>;
+}
+
+@since(version = 0.2.0)
+interface streams {
+    use error.{error};
+    use poll.{pollable};
+
+    variant stream-error {
+        last-operation-failed(error),
+        closed,
+    }
+
+    resource input-stream {
+        read: func(len: u64) -> result<list<u8>, stream-error>;
+        blocking-read: func(len: u64) -> result<list<u8>, stream-error>;
+        subscribe: func() -> pollable;
+    }
+
+    resource output-stream {
+        check-write: func() -> result<u64, stream-error>;
+        write: func(contents: list<u8>) -> result<_, stream-error>;
+        blocking-flush: func() -> result<_, stream-error>;
+        subscribe: func() -> pollable;
+    }
+}
+"""
+
+    let http_wit: str = """
+package wasi:http@0.2.0;
+
+@since(version = 0.2.0)
+interface types {
+    use wasi:clocks/monotonic-clock@0.2.0.{duration};
+    use wasi:io/streams@0.2.0.{input-stream, output-stream};
+    use wasi:io/poll@0.2.0.{pollable};
+
+    variant method {
+        get,
+        head,
+        post,
+        put,
+        delete,
+        connect,
+        options,
+        trace,
+        patch,
+        other(string),
+    }
+
+    variant scheme {
+        HTTP,
+        HTTPS,
+        other(string),
+    }
+
+    type status-code = u16;
+    type field-name = string;
+    type field-value = list<u8>;
+
+    variant header-error {
+        invalid-syntax,
+        forbidden,
+        immutable,
+    }
+
+    resource fields {
+        constructor();
+        from-list: static func(entries: list<tuple<field-name, field-value>>) -> result<fields, header-error>;
+        get: func(name: field-name) -> list<field-value>;
+        has: func(name: field-name) -> bool;
+        set: func(name: field-name, value: list<field-value>) -> result<_, header-error>;
+        entries: func() -> list<tuple<field-name, field-value>>;
+        clone: func() -> fields;
+    }
+
+    type headers = fields;
+
+    resource incoming-request {
+        method: func() -> method;
+        path-with-query: func() -> option<string>;
+        scheme: func() -> option<scheme>;
+        authority: func() -> option<string>;
+        headers: func() -> headers;
+        consume: func() -> result<incoming-body>;
+    }
+
+    resource incoming-body {
+        %stream: func() -> result<input-stream>;
+        finish: static func(this: incoming-body) -> future-trailers;
+    }
+
+    resource future-trailers {
+        subscribe: func() -> pollable;
+        get: func() -> option<result<result<option<headers>, string>>>;
+    }
+
+    resource outgoing-response {
+        constructor(headers: headers);
+        status-code: func() -> status-code;
+        set-status-code: func(status-code: status-code) -> result;
+        headers: func() -> headers;
+        body: func() -> result<outgoing-body>;
+    }
+
+    resource outgoing-body {
+        write: func() -> result<output-stream>;
+        finish: static func(this: outgoing-body, trailers: option<headers>) -> result<_, string>;
+    }
+
+    resource response-outparam {
+        set: static func(param: response-outparam, response: result<outgoing-response, string>);
+    }
+
+    resource request-options {
+        constructor();
+        connect-timeout: func() -> option<duration>;
+        set-connect-timeout: func(duration: option<duration>) -> result;
+    }
+}
+
+@since(version = 0.2.0)
+interface incoming-handler {
+    use types.{incoming-request, response-outparam};
+    handle: func(request: incoming-request, response-out: response-outparam);
+}
+
+@since(version = 0.2.0)
+world proxy {
+    import wasi:clocks/monotonic-clock@0.2.0;
+    import wasi:clocks/wall-clock@0.2.0;
+    import wasi:io/poll@0.2.0;
+    import wasi:io/streams@0.2.0;
+    import types;
+    export incoming-handler;
+}
+"""
+
+    let r: Resolve = Resolve.new()
+    let clocks_pid: PackageId = r.push_str("clocks.wit", clocks_wit)?
+    let io_pid: PackageId = r.push_str("io.wit", io_wit)?
+    let http_pid: PackageId = r.push_str("http.wit", http_wit)?
+
+    assert r.packages.len() == 3u64
+    assert r.find_package("wasi:clocks@0.2.0") == .Some(clocks_pid)
+    assert r.find_package("wasi:io@0.2.0") == .Some(io_pid)
+    assert r.find_package("wasi:http@0.2.0") == .Some(http_pid)
+
+    let types_iid: InterfaceId = r.find_interface(http_pid, "types") ?? InterfaceId { index: 999u64 }
+    assert r.id_of(types_iid) == .Some("wasi:http/types@0.2.0")
+    assert r.interfaces[types_iid.index].functions.contains_str("[constructor]fields")
+    assert r.interfaces[types_iid.index].functions.contains_str("[static]fields.from-list")
+    assert r.interfaces[types_iid.index].functions.contains_str("[method]incoming-body.stream")
+
+    let proxy_wid: WorldId = r.find_world(http_pid, "proxy") ?? WorldId { index: 999u64 }
+    assert r.worlds[proxy_wid.index].imports.len() == 5u64
+    assert r.worlds[proxy_wid.index].exports.len() == 1u64
+
+    // Round-trip the entire multi-package graph!
+    let printed: str = print_resolve(r)
+    let r2: Resolve = parse_str(printed)?
+    assert r2.packages.len() == 3u64
+    assert r2.find_package("wasi:http@0.2.0").is_some()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Upstream Positive Fixtures (resources, use, nested packages, include, gates, flags)
+// ---------------------------------------------------------------------------
+
+test "resolve: upstream resources.wit (constructors, methods, statics, aliases, world resources)" {
+    let src: str = """
+package foo:bar;
+
+interface foo {
+  resource a {}
+  resource b { constructor(); }
+  resource c { constructor(x: u32); }
+  resource d {
+    constructor(x: u32);
+    a: func();
+    b: static func();
+  }
+  resource e {
+    constructor(other: own<e>, other2: borrow<e>);
+    method: func(thing: own<e>, thing2: borrow<e>);
+  }
+  resource f { constructor() -> result<f>; }
+  resource g { constructor() -> result<g, string>; }
+}
+
+world w {
+  resource a;
+  resource b {}
+  resource c { constructor(); }
+}
+
+interface i {
+  resource a;
+  type t1 = a;
+  type t2 = borrow<a>;
+  type t3 = borrow<t1>;
+}
+"""
+    let r: Resolve = parse_str(src)?
+    let pid: PackageId = PackageId { index: 0u64 }
+    let foo_id: InterfaceId = r.find_interface(pid, "foo") ?? InterfaceId { index: 999u64 }
+    let foo: view Interface = r.interfaces[foo_id.index]
+    assert foo.functions.contains_str("[constructor]b")
+    assert foo.functions.contains_str("[method]d.a")
+    assert foo.functions.contains_str("[static]d.b")
+    // Verify method `d.a` received implicit `self: borrow<d>` parameter.
+    if foo.functions.get_view_str("[method]d.a") is .Some(m) {
+        assert m.params.len() == 1u64
+        assert m.params[0u64].name == "self"
+        if m.params[0u64].ty is .Id(tid) {
+            assert r.types[tid.index].kind is .Handle(.Borrow(_))
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    // Verify constructor `b` returns implicit `own<b>`.
+    if foo.functions.get_view_str("[constructor]b") is .Some(cb) {
+        if cb.results is .Anon(.Id(tid)) {
+            assert r.types[tid.index].kind is .Handle(.Own(_))
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    // Verify `t1` stays `Type(Id(a))` so `borrow<t1>` works!
+    let i_id: InterfaceId = r.find_interface(pid, "i") ?? InterfaceId { index: 999u64 }
+    let t1_id: TypeId = r.interfaces[i_id.index].types.get_cloned_str("t1") ?? TypeId { index: 999u64 }
+    assert r.types[t1_id.index].kind is .Type(.Id(_))
+    let t3_id: TypeId = r.interfaces[i_id.index].types.get_cloned_str("t3") ?? TypeId { index: 999u64 }
+    assert r.types[t3_id.index].kind is .Handle(.Borrow(_))
+}
+
+test "resolve: upstream use.wit, use-chain.wit, and multi-file package merging" {
+    let f1: str = """
+package foo:multi;
+
+interface bar {
+  type the-type = u32;
+}
+
+interface empty {}
+"""
+    let f2: str = """
+package foo:multi;
+
+use bar as bar-alias;
+
+interface foo {
+  use bar-alias.{the-type};
+}
+
+interface baz {
+  use foo.{the-type};
+  use bar.{the-type as %type};
+  use empty.{};
+  use-fn: func(x: the-type) -> %type;
+}
+"""
+    let files: Vec<(str, str)> = [("a.wit", f1), ("b.wit", f2)]
+    let r: Resolve = Resolve.new()
+    let pid: PackageId = r.push_files(files)?
+    assert r.packages.len() == 1u64
+    let baz_id: InterfaceId = r.find_interface(pid, "baz") ?? InterfaceId { index: 999u64 }
+    assert r.interfaces[baz_id.index].types.contains_str("the-type")
+    assert r.interfaces[baz_id.index].types.contains_str("type")
+    assert r.interfaces[baz_id.index].functions.contains_str("use-fn")
+}
+
+test "resolve: upstream packages-multiple-nested.wit" {
+    let src: str = """
+package foo:root;
+
+package foo:name {
+  interface i1 {
+    type a = u32;
+  }
+  world w1 {
+    import imp1: interface {
+      use i1.{a};
+    }
+  }
+}
+
+package bar:name {
+  interface i2 {
+    type b = u32;
+  }
+  world w2 {
+    import imp2: interface {
+      use i2.{b};
+    }
+  }
+}
+
+interface i0 {
+  use foo:name/i1.{a};
+  type c = option<a>;
+}
+
+world w0 {
+  export i0;
+  import foo:name/i1;
+}
+"""
+    let r: Resolve = parse_str(src)?
+    assert r.packages.len() == 3u64
+    let root_pid: PackageId = r.find_package("foo:root") ?? PackageId { index: 999u64 }
+    let w0_id: WorldId = r.find_world(root_pid, "w0") ?? WorldId { index: 999u64 }
+    assert r.worlds[w0_id.index].imports.len() == 1u64
+    assert r.worlds[w0_id.index].exports.len() == 1u64
+}
+
+test "resolve: world include with renaming and resource method renaming" {
+    let src: str = """
+package foo:inc;
+
+interface shared {
+  type id = u64;
+}
+
+world base-a {
+  import shared;
+  import a: func() -> u32;
+  resource r {
+    constructor();
+    ping: func() -> u32;
+  }
+}
+
+world base-b {
+  import shared;
+  import a: func() -> string;
+}
+
+world combined {
+  include base-a with { a as a-from-a, r as renamed-r }
+  include base-b;
+}
+"""
+    let r: Resolve = parse_str(src)?
+    let pid: PackageId = PackageId { index: 0u64 }
+    let wid: WorldId = r.find_world(pid, "combined") ?? WorldId { index: 999u64 }
+    let w: view World = r.worlds[wid.index]
+    assert w.import_by_name("a-from-a").is_some()
+    assert w.import_by_name("a").is_some()
+    assert w.import_by_name("renamed-r").is_some()
+    assert w.import_by_name("[constructor]renamed-r").is_some()
+    assert w.import_by_name("[method]renamed-r.ping").is_some()
+    // `shared` interface deduplicated across both includes!
+    let shared_id: InterfaceId = r.find_interface(pid, "shared") ?? InterfaceId { index: 999u64 }
+    assert w.import_by_interface(shared_id).is_some()
+}
+
+test "resolve: @since, @unstable, @deprecated feature-gate filtering" {
+    let src: str = """
+package a:b@1.0.1;
+
+@since(version = 1.0.0)
+@deprecated(version = 1.0.1)
+interface stable-iface {
+  @since(version = 1.0.0)
+  f: func();
+}
+
+@unstable(feature = exp-off)
+interface off-iface {
+  @unstable(feature = exp-off)
+  g: func();
+}
+
+@unstable(feature = exp-on)
+interface on-iface {
+  @unstable(feature = exp-off)
+  hidden: func();
+  @unstable(feature = exp-on)
+  visible: func();
+}
+"""
+    // With only `exp-on` enabled: `stable-iface` and `on-iface` kept, `off-iface` and `hidden` filtered out.
+    let r: Resolve = Resolve.new()
+    r.enable_feature("exp-on")
+    let pid: PackageId = r.push_str("gates.wit", src)?
+    assert r.find_interface(pid, "stable-iface").is_some()
+    assert r.find_interface(pid, "off-iface").is_none()
+    let on_id: InterfaceId = r.find_interface(pid, "on-iface") ?? InterfaceId { index: 999u64 }
+    assert r.interfaces[on_id.index].functions.contains_str("visible")
+    assert !r.interfaces[on_id.index].functions.contains_str("hidden")
+
+    // With `all_features: true`: everything retained.
+    let r_all: Resolve = parse_str(src)?
+    let pid_all: PackageId = PackageId { index: 0u64 }
+    assert r_all.find_interface(pid_all, "off-iface").is_some()
+    let on_all: InterfaceId = r_all.find_interface(pid_all, "on-iface") ?? InterfaceId { index: 999u64 }
+    assert r_all.interfaces[on_all.index].functions.contains_str("hidden")
+}
+
+test "resolve: max 32 flags accepted, 33 flags rejected" {
+    let ok32: str = """
+package foo:%flags;
+interface i {
+  flags f {
+    b0, b1, b2, b3, b4, b5, b6, b7,
+    b8, b9, b10, b11, b12, b13, b14, b15,
+    b16, b17, b18, b19, b20, b21, b22, b23,
+    b24, b25, b26, b27, b28, b29, b30, b31,
+  }
+}
+"""
+    let r: Resolve = parse_str(ok32)?
+    assert r.types.len() == 1u64
+
+    let bad33: str = """
+package foo:%flags;
+interface i {
+  flags f {
+    b0, b1, b2, b3, b4, b5, b6, b7,
+    b8, b9, b10, b11, b12, b13, b14, b15,
+    b16, b17, b18, b19, b20, b21, b22, b23,
+    b24, b25, b26, b27, b28, b29, b30, b31,
+    b32,
+  }
+}
+"""
+    match try parse_str(bad33) {
+        .Err(e) => assert e.kind == .ValidationError,
+        .Ok(_) => assert false,
+    }
+}
+
+test "resolve: upstream wasi.wit filesystem errno enum and doc comments" {
+    let src: str = """
+package wasi:filesystem;
+
+interface wasi {
+  enum clockid {
+    /// The clock measuring real time.
+    realtime,
+    /// The store-wide monotonic clock.
+    monotonic,
+  }
+
+  /// Timestamp in nanoseconds.
+  type timestamp = u64;
+
+  /// Error codes returned by functions.
+  enum errno {
+    success, toobig, access, addrinuse, addrnotavail, afnosupport, again,
+    already, badf, badmsg, busy, canceled, child, connaborted, connrefused,
+    connreset, deadlk, destaddrreq, dom, dquot, exist, fault, fbig,
+    hostunreach, idrm, ilseq, inprogress, intr, inval, io, isconn, isdir,
+    loop-err, mfile, mlink, msgsize, multihop, nametoolong, netdown, netreset,
+    netunreach, nfile, nobufs, nodev, noent, noexec, nolck, nolink, nomem,
+    nomsg, noprotoopt, nospc, nosys, notconn, notdir, notempty, notrecoverable,
+    notsock, notsup, notty, nxio, overflow, ownerdead, perm, pipe, proto,
+    protonosupport, prototype, range, rofs, spipe, srch, stale, timedout,
+    txtbsy, xdev, notcapable,
+  }
+}
+"""
+    let r: Resolve = parse_str(src)?
+    let iid: InterfaceId = r.find_interface(PackageId { index: 0u64 }, "wasi") ?? InterfaceId { index: 999u64 }
+    let errno_tid: TypeId = r.interfaces[iid.index].types.get_cloned_str("errno") ?? TypeId { index: 999u64 }
+    if r.types[errno_tid.index].kind is .Enum(e) {
+        assert e.cases.len() == 77u64
+        assert e.tag() == .U8
+    } else {
+        assert false
+    }
+    let sa: SizeAlign = SizeAlign.from_resolve(r, .None)?
+    assert sa.size_wasm32(.Id(errno_tid)) == 1u64
+}
+
+test "resolve: accessors get/set pairing in interface and across world include" {
+    let src: str = """
+package foo:acc;
+
+interface props {
+  val: set(v: u32) -> result<_, string>;
+  val: get() -> u32;
+  resource r {
+    count: get() -> u64;
+    count: set(v: u64);
+    global: static get() -> bool;
+    global: static set(v: bool);
+  }
+}
+
+world base-get {
+  import x: get() -> u32;
+}
+
+world derived {
+  include base-get;
+  import x: set(v: u32);
+}
+"""
+    let r: Resolve = parse_str(src)?
+    let pid: PackageId = PackageId { index: 0u64 }
+    let iid: InterfaceId = r.find_interface(pid, "props") ?? InterfaceId { index: 999u64 }
+    assert r.interfaces[iid.index].functions.contains_str("[get]val")
+    assert r.interfaces[iid.index].functions.contains_str("[set]val")
+    assert r.interfaces[iid.index].functions.contains_str("[method][get]r.count")
+    assert r.interfaces[iid.index].functions.contains_str("[static][set]r.global")
+}
+
+// ---------------------------------------------------------------------------
+// 3. Negative Validation Suite (`parse-fail` parity)
+// ---------------------------------------------------------------------------
+
+test "resolve-fail: recursive type cycles, interface use cycles, world include cycles, package cycles" {
+    let cycle_cases: Vec<str> = [
+        "package a:b; interface i { type a = a; }",
+        "package a:b; interface i { type a = b; type b = a; }",
+        "package a:b; interface i { record node { next: option<node> } }",
+        "package a:b; interface i { record tree { kids: list<tree> } }",
+        "package a:b; interface i { variant expr { lit(u32), neg(expr) } }",
+        "package a:b; interface i { type t = tuple<u32, t>; }",
+        "package a:b; interface a { use a.{x}; }",
+        "package a:b; interface a { use b.{y}; type x = u32; } interface b { use a.{x}; type y = u32; }",
+        "package a:b; world w1 { include w2; } world w2 { include w1; }",
+        "package root:pkg; package a:b { interface i { use c:d/j.{t}; type s = u32; } } package c:d { interface j { use a:b/i.{s}; type t = u32; } }",
+    ]
+    for src in cycle_cases {
+        match try parse_str(src) {
+            .Err(e) => assert e.kind == .CycleError,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "resolve-fail: undefined items, legacy float32/float64, missing foreign package/interface/type" {
+    let not_found_cases: Vec<str> = [
+        "package a:b; interface i { type x = unknown-ty; }",
+        "package a:b; interface i { type x = float32; }",
+        "package a:b; interface i { type x = float64; }",
+        "package a:b; interface i { use missing-iface.{x}; }",
+        "package a:b; interface i { use no:pkg/iface.{x}; }",
+        "package a:b; package p:q { interface j {} } interface i { use p:q/j.{missing-type}; }",
+        "package a:b; world w { import missing-iface; }",
+    ]
+    for src in not_found_cases {
+        match try parse_str(src) {
+            .Err(e) => assert e.kind == .ItemNotFound,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "resolve-fail: duplicate names and strong kebab-case uniqueness collisions" {
+    let dup_cases: Vec<str> = [
+        "package a:b; interface i { record r { a: u32, a: u64 } }",
+        "package a:b; interface i { record r { foo-bar: u32, FOO-BAR: u64 } }",
+        "package a:b; interface i { variant v { a, a(u32) } }",
+        "package a:b; interface i { enum e { x, X } }",
+        "package a:b; interface i { flags f { read, READ } }",
+        "package a:b; interface i { f: func(x: u32, X: u64); }",
+        "package a:b; interface i { type a = u32; a: func(); }",
+        "package a:b; interface i { p: func(); p: get() -> u32; }",
+        "package a:b; interface i {} interface I {}",
+        "package a:b; world w { import f: func(); import F: func(); }",
+        "package a:b; world w1 { import a: func(); } world w2 { import a: func(); } world w3 { include w1; include w2; }",
+        "package a:b; package p:q {} package p:q {}",
+    ]
+    for src in dup_cases {
+        match try parse_str(src) {
+            .Err(e) => assert e.kind == .DuplicateName,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "resolve-fail: semantic validation errors (empty aggregates, borrow returns, bad handles, gates, accessors)" {
+    let val_cases: Vec<str> = [
+        "package a:b; interface i { record r {} }",
+        "package a:b; interface i { variant v {} }",
+        "package a:b; interface i { enum e {} }",
+        "package a:b; interface i { flags f {} }",
+        "package a:b; interface i { type t = tuple<>; }",
+        "package a:b; interface i { type t = list<u8, 0>; }",
+        "package a:b; interface i { type m = map<f32, u32>; }",
+        "package a:b; interface i { type x = u32; type h = own<x>; }",
+        "package a:b; interface i { type x = u32; type h = borrow<x>; }",
+        "package a:b; interface i { resource r; f: func() -> borrow<r>; }",
+        "package a:b; interface i { resource r; record wrap { b: borrow<r> } f: func() -> option<wrap>; }",
+        "package a:b; interface i { resource r { constructor() -> u32; } }",
+        "package a:b; interface i { resource r; resource s { constructor() -> result<r>; } }",
+        "package a:b; interface i { p: get(x: u32) -> u32; }",
+        "package a:b; interface i { p: get(); }",
+        "package a:b; interface i { p: set(); }",
+        "package a:b; interface i { p: get() -> u32; p: set(x: u32) -> u32; }",
+        "package a:b; interface i { p: set(x: u32); }",
+        "package a:b; @since(version = 1.0.0) @unstable(feature = f) interface i {}",
+        "package a:b; @deprecated(version = 1.0.0) interface i {}",
+        "package a:b; @external-id(\"x\") interface i {}",
+        "interface no-package-header {}",
+        "package a:b; world w1 { import a: func(); } world w2 { include w1 with { missing as b } }",
+    ]
+    for src in val_cases {
+        match try parse_str(src) {
+            .Err(e) => assert e.kind == .ValidationError,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "resolve-fail: resolved type alias chain exceeding MAX_DEPTH = 64" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("package a:b;\ninterface deep {\n  type t0 = u32;\n")
+    let i: u64 = 1u64
+    while i <= 66u64 {
+        let prev: u64 = i - 1u64
+        out.push_str("  type t${i} = t${prev};\n")
+        i += 1u64
+    }
+    out.push_str("}\n")
+    let src: str = out.to_str() ?? ""
+    match try parse_str(src) {
+        .Err(e) => assert e.kind == .DepthLimitExceeded,
+        .Ok(_) => assert false,
+    }
+}

@@ -1,0 +1,817 @@
+/// Resolved WIT Intermediate Representation (IR) arenas and types.
+/// Mirrors `wasm-tools/crates/wit-parser/src/lib.rs` with flat `Vec<T>` arenas,
+/// typed index handles, and `std.SecureMap` (`caps: []`) O(1) lookups.
+namespace wit_parser
+
+/// Typed index into `Resolve.types` or `UnresolvedPackage.types`.
+@derive(Copy, Eq, Show)
+pub struct TypeId {
+    pub index: u64,
+}
+
+/// Typed index into `Resolve.interfaces` or `UnresolvedPackage.interfaces`.
+@derive(Copy, Eq, Show)
+pub struct InterfaceId {
+    pub index: u64,
+}
+
+/// Typed index into `Resolve.worlds` or `UnresolvedPackage.worlds`.
+@derive(Copy, Eq, Show)
+pub struct WorldId {
+    pub index: u64,
+}
+
+/// Typed index into `Resolve.packages`.
+@derive(Copy, Eq, Show)
+pub struct PackageId {
+    pub index: u64,
+}
+
+/// Canonical package identifier `ns:name[@version]`.
+@derive(Eq, Show)
+pub struct PackageName {
+    pub ns: str,
+    pub name: str,
+    pub version: Option<SemVer>,
+}
+
+/// Format a `PackageName` as `ns:name` or `ns:name@version`.
+pub fn PackageName.format(p: PackageName) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.ns.len() + p.name.len() + 16u64)
+    out.push_str(p.ns)
+    out.push_byte(':')
+    out.push_str(p.name)
+    match p.version {
+        .Some(v) => {
+            out.push_byte('@')
+            out.push_str(v.format())
+        }
+        .None => (),
+    }
+    out.to_str() ?? ""
+}
+
+/// Format the fully qualified interface identifier `ns:name/iface[@version]`.
+pub fn PackageName.interface_id(p: PackageName, iface: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.ns.len() + p.name.len() + iface.len() + 18u64)
+    out.push_str(p.ns)
+    out.push_byte(':')
+    out.push_str(p.name)
+    out.push_byte('/')
+    out.push_str(iface)
+    match p.version {
+        .Some(v) => {
+            out.push_byte('@')
+            out.push_str(v.format())
+        }
+        .None => (),
+    }
+    out.to_str() ?? ""
+}
+
+/// Stability annotation from `@since`, `@unstable`, and `@deprecated` feature gates.
+@derive(Eq, Show)
+pub enum Stability {
+    Unknown,
+    Unstable { pub feature: str, pub deprecated: Option<SemVer> },
+    Stable { pub since: SemVer, pub deprecated: Option<SemVer> },
+}
+
+/// Return true if stability is `Stability.Unknown`.
+pub fn Stability.is_unknown(s: Stability) -> bool {
+    s is .Unknown
+}
+
+/// Return true if stability is `Stability.Stable`.
+pub fn Stability.is_stable(s: Stability) -> bool {
+    s is .Stable { .. }
+}
+
+/// Integer width used for Canonical ABI discriminants and flag representations.
+@derive(Copy, Eq, Show)
+pub enum Int {
+    U8,
+    U16,
+    U32,
+    U64,
+}
+
+/// Canonical ABI bitset representation of a `flags` type.
+@derive(Copy, Eq, Show)
+pub enum FlagsRepr {
+    U8,
+    U16,
+    U32(u64),
+}
+
+/// Number of core `u32` words needed to flatten a `flags` type.
+pub fn FlagsRepr.count(r: FlagsRepr) -> u64 {
+    match r {
+        .U8 => 1u64,
+        .U16 => 1u64,
+        .U32(n) => n,
+    }
+}
+
+/// Compute the Canonical ABI discriminant integer type for `num_cases` cases.
+pub fn discriminant_type(num_cases: u64) -> Int {
+    if num_cases <= 256u64 {
+        .U8
+    } else if num_cases <= 65536u64 {
+        .U16
+    } else {
+        .U32
+    }
+}
+
+/// Byte size of a Canonical ABI discriminant for `num_cases` cases (1, 2, or 4 bytes).
+pub fn discriminant_size(num_cases: u64) -> u64 {
+    match discriminant_type(num_cases) {
+        .U8 => 1u64,
+        .U16 => 2u64,
+        .U32 => 4u64,
+        .U64 => 8u64,
+    }
+}
+
+/// Resource handle polarity: owned (`own<R>`) or borrowed (`borrow<R>`).
+@derive(Copy, Eq, Show)
+pub enum Handle {
+    Own(TypeId),
+    Borrow(TypeId),
+}
+
+/// A resolved WIT value type (primitive or arena `TypeId`).
+@derive(Copy, Eq, Show)
+pub enum Type {
+    Bool,
+    U8,
+    U16,
+    U32,
+    U64,
+    S8,
+    S16,
+    S32,
+    S64,
+    F32,
+    F64,
+    Char,
+    String,
+    ErrorContext,
+    Id(TypeId),
+}
+
+/// Owning scope of a resolved `TypeDef`.
+@derive(Copy, Eq, Show)
+pub enum TypeOwner {
+    World(WorldId),
+    Interface(InterfaceId),
+    None,
+}
+
+/// A single field in a resolved `record`.
+@derive(Eq, Show)
+pub struct Field {
+    pub name: str,
+    pub ty: Type,
+    pub docs: Docs,
+    pub span: Span,
+}
+
+/// A resolved WIT `record` type.
+@derive(Eq, Show)
+pub struct Record {
+    pub fields: Vec<Field>,
+}
+
+/// A single flag in a resolved `flags` bitset.
+@derive(Eq, Show)
+pub struct Flag {
+    pub name: str,
+    pub docs: Docs,
+    pub span: Span,
+}
+
+/// A resolved WIT `flags` type.
+@derive(Eq, Show)
+pub struct Flags {
+    pub flags: Vec<Flag>,
+}
+
+/// Canonical ABI storage representation for `flags` (`U8` for 1..=8, `U16` for 9..=16, `U32(n)` for 17..=32).
+pub fn Flags.repr(f: Flags) -> FlagsRepr {
+    let n: u64 = f.flags.len()
+    if n == 0u64 {
+        .U32(0u64)
+    } else if n <= 8u64 {
+        .U8
+    } else if n <= 16u64 {
+        .U16
+    } else {
+        .U32((n + 31u64) / 32u64)
+    }
+}
+
+/// A resolved WIT `tuple<T1, T2, ...>` type.
+@derive(Eq, Show)
+pub struct Tuple {
+    pub types: Vec<Type>,
+}
+
+/// A single case in a resolved `variant`.
+@derive(Eq, Show)
+pub struct Case {
+    pub name: str,
+    pub ty: Option<Type>,
+    pub docs: Docs,
+    pub span: Span,
+}
+
+/// A resolved WIT `variant` tagged union type.
+@derive(Eq, Show)
+pub struct Variant {
+    pub cases: Vec<Case>,
+}
+
+/// Canonical ABI discriminant width for this `variant`.
+pub fn Variant.tag(v: Variant) -> Int {
+    discriminant_type(v.cases.len())
+}
+
+/// A single case in a resolved `enum`.
+@derive(Eq, Show)
+pub struct EnumCase {
+    pub name: str,
+    pub docs: Docs,
+    pub span: Span,
+}
+
+/// A resolved WIT `enum` type.
+@derive(Eq, Show)
+pub struct Enum {
+    pub cases: Vec<EnumCase>,
+}
+
+/// Canonical ABI discriminant width for this `enum`.
+pub fn Enum.tag(e: Enum) -> Int {
+    discriminant_type(e.cases.len())
+}
+
+/// A resolved WIT `result<ok?, err?>` type.
+@derive(Copy, Eq, Show)
+pub struct ResultType {
+    pub ok: Option<Type>,
+    pub err: Option<Type>,
+}
+
+/// Structural kind of a `TypeDef` entry in the types arena.
+@derive(Eq, Show)
+pub enum TypeDefKind {
+    Record(Record),
+    Resource,
+    Handle(Handle),
+    Flags(Flags),
+    Tuple(Tuple),
+    Variant(Variant),
+    Enum(Enum),
+    Option(Type),
+    Result(ResultType),
+    List(Type),
+    FixedLengthList { pub ty: Type, pub size: u32 },
+    Map { pub key: Type, pub value: Type },
+    Future(Option<Type>),
+    Stream(Option<Type>),
+    Type(Type),
+    /// Placeholder for a foreign type in an `UnresolvedPackage`; eliminated during `Resolve.push_package`.
+    Unknown,
+}
+
+/// Short human-readable kind tag for diagnostics.
+pub fn TypeDefKind.as_str(k: TypeDefKind) -> str {
+    match k {
+        .Record(_) => "record",
+        .Resource => "resource",
+        .Handle(h) => match h {
+            .Own(_) => "own",
+            .Borrow(_) => "borrow",
+        },
+        .Flags(_) => "flags",
+        .Tuple(_) => "tuple",
+        .Variant(_) => "variant",
+        .Enum(_) => "enum",
+        .Option(_) => "option",
+        .Result(_) => "result",
+        .List(_) => "list",
+        .FixedLengthList { .. } => "fixed-length list",
+        .Map { .. } => "map",
+        .Future(_) => "future",
+        .Stream(_) => "stream",
+        .Type(_) => "type",
+        .Unknown => "unknown",
+    }
+}
+
+/// Full definition of a named or anonymous type stored in `Resolve.types`.
+@derive(Eq, Show)
+pub struct TypeDef {
+    pub name: Option<str>,
+    pub kind: TypeDefKind,
+    pub owner: TypeOwner,
+    pub docs: Docs,
+    pub stability: Stability,
+    pub span: Span,
+    pub external_id: Option<str>,
+}
+
+/// A resolved function parameter or named return entry.
+@derive(Eq, Show)
+pub struct Param {
+    pub name: str,
+    pub ty: Type,
+    pub span: Span,
+}
+
+/// Return signature of a resolved WIT function (void, single anonymous type, or named multi-return).
+@derive(Eq, Show)
+pub enum FunctionResults {
+    Empty,
+    Anon(Type),
+    Named(Vec<Param>),
+}
+
+/// Return the single result type if `Anon(ty)`, else `.None`.
+pub fn FunctionResults.single(r: FunctionResults) -> Option<Type> {
+    match r {
+        .Anon(t) => .Some(t),
+        _ => .None,
+    }
+}
+
+/// Collect all result types in declaration order (`0`, `1`, or `N` for named multi-returns).
+pub fn FunctionResults.types(r: FunctionResults) -> Vec<Type> {
+    let out: Vec<Type> = []
+    match r {
+        .Empty => (),
+        .Anon(t) => out.push(t),
+        .Named(ps) => {
+            for p in ps {
+                out.push(p.ty)
+            }
+        }
+    }
+    out
+}
+
+/// Function classification including freestanding, async, accessors, and resource methods/constructors.
+@derive(Copy, Eq, Show)
+pub enum FunctionKind {
+    Freestanding,
+    AsyncFreestanding,
+    Getter,
+    Setter,
+    Method(TypeId),
+    AsyncMethod(TypeId),
+    MethodGetter(TypeId),
+    MethodSetter(TypeId),
+    Static(TypeId),
+    AsyncStatic(TypeId),
+    StaticGetter(TypeId),
+    StaticSetter(TypeId),
+    Constructor(TypeId),
+}
+
+/// Return true if this function is declared `async`.
+pub fn FunctionKind.is_async(k: FunctionKind) -> bool {
+    match k {
+        .AsyncFreestanding | .AsyncMethod(_) | .AsyncStatic(_) => true,
+        _ => false,
+    }
+}
+
+/// Return the `AccessorKind` if this function is a getter or setter.
+pub fn FunctionKind.accessor(k: FunctionKind) -> Option<AccessorKind> {
+    match k {
+        .Getter | .MethodGetter(_) | .StaticGetter(_) => .Some(.Getter),
+        .Setter | .MethodSetter(_) | .StaticSetter(_) => .Some(.Setter),
+        _ => .None,
+    }
+}
+
+/// Return the owning resource `TypeId` if this function belongs to a resource.
+pub fn FunctionKind.resource(k: FunctionKind) -> Option<TypeId> {
+    match k {
+        .Method(id) | .AsyncMethod(id) | .MethodGetter(id) | .MethodSetter(id)
+        | .Static(id) | .AsyncStatic(id) | .StaticGetter(id) | .StaticSetter(id)
+        | .Constructor(id) => .Some(id),
+        _ => .None,
+    }
+}
+
+/// A resolved WIT function declaration.
+@derive(Eq, Show)
+pub struct Function {
+    pub name: str,
+    pub kind: FunctionKind,
+    pub params: Vec<Param>,
+    pub results: FunctionResults,
+    pub docs: Docs,
+    pub stability: Stability,
+    pub span: Span,
+    pub external_id: Option<str>,
+}
+
+/// Extract the unmangled WIT method/function name (stripping `[method]r.`, `[static]r.`, `[get]`, etc.).
+pub fn Function.item_name(f: Function) -> str {
+    match f.kind {
+        .Freestanding | .AsyncFreestanding => f.name.clone(),
+        .Constructor(_) => "constructor",
+        .Getter | .Setter => {
+            let close: u64 = f.name.find("]") ?? 0u64
+            if close + 1u64 < f.name.len() {
+                f.name[(close + 1u64)..f.name.len()].clone()
+            } else {
+                f.name.clone()
+            }
+        }
+        _ => {
+            let dot: u64 = f.name.find(".") ?? 0u64
+            if dot + 1u64 < f.name.len() {
+                f.name[(dot + 1u64)..f.name.len()].clone()
+            } else {
+                f.name.clone()
+            }
+        }
+    }
+}
+
+/// A resolved WIT `interface` (named top-level or anonymous inline interface in a world).
+pub struct Interface {
+    pub name: Option<str>,
+    pub types: std.SecureMap<str, TypeId>,
+    pub functions: std.SecureMap<str, Function>,
+    pub docs: Docs,
+    pub stability: Stability,
+    pub package: Option<PackageId>,
+    pub span: Span,
+}
+
+/// Create an empty `Interface` with deterministic `SecureMap` tables.
+pub fn Interface.empty(name: Option<str>, span: Span) -> Interface {
+    Interface {
+        name: name.clone(),
+        types: new_str_map<TypeId>(),
+        functions: new_str_map<Function>(),
+        docs: Docs.empty(),
+        stability: .Unknown,
+        package: .None,
+        span,
+    }
+}
+
+/// Key for a world's `imports` or `exports` map: either a kebab-name or an interface ID.
+@derive(Eq, Show)
+pub enum WorldKey {
+    Name(str),
+    Interface(InterfaceId),
+}
+
+/// Stable string map key encoding a `WorldKey` without collisions between names and interface IDs.
+pub fn WorldKey.map_key(k: WorldKey) -> str {
+    match k {
+        .Name(n) => "n:${n}",
+        .Interface(id) => "i:${id.index}",
+    }
+}
+
+/// An imported or exported item in a `World`.
+@derive(Eq, Show)
+pub enum WorldItem {
+    Interface {
+        pub id: InterfaceId,
+        pub stability: Stability,
+        pub external_id: Option<str>,
+        pub docs: Docs,
+        pub span: Span,
+    },
+    Function(Function),
+    Type {
+        pub id: TypeId,
+        pub span: Span,
+    },
+}
+
+/// Return the source `Span` of a `WorldItem`.
+pub fn WorldItem.span(item: WorldItem) -> Span {
+    match item {
+        .Interface { span, .. } => span,
+        .Function(f) => f.span,
+        .Type { span, .. } => span,
+    }
+}
+
+/// Pair of `WorldKey` and `WorldItem` stored inside `World.imports` / `World.exports`.
+@derive(Eq, Show)
+pub struct WorldEntry {
+    pub key: WorldKey,
+    pub item: WorldItem,
+}
+
+/// A rename rule `old as new` inside `include world with { ... }`.
+@derive(Eq, Show)
+pub struct IncludeName {
+    pub name: str,
+    pub as_name: str,
+}
+
+/// Pending `include` directive inside an `UnresolvedPackage`'s world (resolved in `Resolve`).
+@derive(Eq, Show)
+pub struct WorldInclude {
+    pub stability: Stability,
+    pub id: WorldId,
+    pub names: Vec<IncludeName>,
+    pub span: Span,
+}
+
+/// A resolved WIT `world`.
+pub struct World {
+    pub name: str,
+    pub imports: std.SecureMap<str, WorldEntry>,
+    pub exports: std.SecureMap<str, WorldEntry>,
+    pub package: Option<PackageId>,
+    pub docs: Docs,
+    pub stability: Stability,
+    pub includes: Vec<WorldInclude>,
+    pub span: Span,
+}
+
+/// Create an empty `World` with deterministic `SecureMap` tables.
+pub fn World.empty(name: str, span: Span) -> World {
+    World {
+        name: name.clone(),
+        imports: new_str_map<WorldEntry>(),
+        exports: new_str_map<WorldEntry>(),
+        package: .None,
+        docs: Docs.empty(),
+        stability: .Unknown,
+        includes: [],
+        span,
+    }
+}
+
+/// Look up a named import in `w` by kebab-name.
+pub fn World.import_by_name(w: World, name: str) -> Option<view WorldEntry> {
+    let k: str = "n:${name}"
+    w.imports.get_view_str(k)
+}
+
+/// Look up an interface import in `w` by `InterfaceId`.
+pub fn World.import_by_interface(w: World, id: InterfaceId) -> Option<view WorldEntry> {
+    let k: str = "i:${id.index}"
+    w.imports.get_view_str(k)
+}
+
+/// Look up a named export in `w` by kebab-name.
+pub fn World.export_by_name(w: World, name: str) -> Option<view WorldEntry> {
+    let k: str = "n:${name}"
+    w.exports.get_view_str(k)
+}
+
+/// Look up an interface export in `w` by `InterfaceId`.
+pub fn World.export_by_interface(w: World, id: InterfaceId) -> Option<view WorldEntry> {
+    let k: str = "i:${id.index}"
+    w.exports.get_view_str(k)
+}
+
+/// A resolved WIT `package` containing its interfaces and worlds.
+pub struct Package {
+    pub name: PackageName,
+    pub docs: Docs,
+    pub interfaces: std.SecureMap<str, InterfaceId>,
+    pub worlds: std.SecureMap<str, WorldId>,
+}
+
+/// Stub reference to a foreign interface or world recorded in an `UnresolvedPackage`.
+@derive(Copy, Eq, Show)
+pub enum ForeignStubId {
+    Interface(InterfaceId),
+    World(WorldId),
+}
+
+/// Record of a single foreign package item dependency in an `UnresolvedPackage`.
+@derive(Eq, Show)
+pub struct ForeignDepEntry {
+    pub pkg_name: PackageName,
+    pub pkg_key: str,
+    pub item_name: str,
+    pub stub_id: ForeignStubId,
+    pub span: Span,
+    pub stabilities: Vec<Stability>,
+}
+
+/// Source file entry stored inside `SourceMap` for line/col error diagnostics.
+@derive(Eq, Show)
+pub struct SourceEntry {
+    pub path: str,
+    pub contents: str,
+    pub offset: u64,
+}
+
+/// In-memory collection of virtual WIT files with global byte-offset mapping.
+@derive(Eq, Show)
+pub struct SourceMap {
+    pub sources: Vec<SourceEntry>,
+    pub total_len: u64,
+}
+
+/// Create an empty `SourceMap`.
+pub fn SourceMap.new() -> SourceMap {
+    SourceMap { sources: [], total_len: 0u64 }
+}
+
+/// Add a virtual file `(path, contents)` to `sm`, returning its base byte offset.
+pub fn SourceMap.push(mut sm: SourceMap, path: str, contents: str) -> u64 {
+    let off: u64 = sm.total_len
+    let len: u64 = contents.len() + 1u64
+    sm.sources.push(SourceEntry { path: path.clone(), contents: contents.clone(), offset: off })
+    sm.total_len = off + len
+    off
+}
+
+/// Append all sources from `other` into `sm`, returning the offset shift to apply to spans.
+pub fn SourceMap.append(mut sm: SourceMap, other: SourceMap) -> u64 {
+    let base: u64 = sm.total_len
+    for entry in other.sources {
+        let len: u64 = entry.contents.len() + 1u64
+        sm.sources.push(SourceEntry {
+            path: entry.path.clone(),
+            contents: entry.contents.clone(),
+            offset: entry.offset + base,
+        })
+        sm.total_len += len
+    }
+    base
+}
+
+/// Build a `WitError` with accurate `(file, line, col)` resolved from `sm` and global `span`.
+pub fn SourceMap.error_at(sm: SourceMap, kind: ErrorKind, message: str, span: Span) -> WitError {
+    if !span.is_known() || sm.sources.is_empty() {
+        return wit_error_simple(kind, message)
+    }
+    let idx: u64 = 0u64
+    let n: u64 = sm.sources.len()
+    let found: u64 = n - 1u64
+    while idx < n {
+        let e: view SourceEntry = sm.sources[idx]
+        let next_off: u64 = e.offset + e.contents.len() + 1u64
+        if span.start >= e.offset && span.start < next_off {
+            found = idx
+            break
+        }
+        idx += 1u64
+    }
+    let src_entry: view SourceEntry = sm.sources[found]
+    let rel_start: u64 = if span.start >= src_entry.offset { span.start - src_entry.offset } else { 0u64 }
+    let rel_end: u64 = if span.end >= src_entry.offset { span.end - src_entry.offset } else { rel_start }
+    let lim: u64 = src_entry.contents.len()
+    let clamped_start: u64 = if rel_start <= lim { rel_start } else { lim }
+    let clamped_end: u64 = if rel_end <= lim { rel_end } else { lim }
+    wit_error_at(kind, message, src_entry.path, src_entry.contents, clamped_start, clamped_end)
+}
+
+/// Parsed and intra-package-validated WIT package awaiting foreign dependency resolution.
+pub struct UnresolvedPackage {
+    pub name: PackageName,
+    pub name_span: Span,
+    pub docs: Docs,
+    pub types: Vec<TypeDef>,
+    pub interfaces: Vec<Interface>,
+    pub worlds: Vec<World>,
+    pub foreign_deps: Vec<ForeignDepEntry>,
+    pub foreign_interfaces: std.SecureMap<u64, bool>,
+    pub foreign_worlds: std.SecureMap<u64, bool>,
+    /// Pairs of `(stub_type_id_index, span)` that must resolve to a `Resource` type.
+    pub required_resource_types: Vec<(TypeId, Span)>,
+}
+
+/// Parsed group consisting of one `main` package plus zero or more `nested` packages and their `source_map`.
+pub struct UnresolvedPackageGroup {
+    pub main: UnresolvedPackage,
+    pub nested: Vec<UnresolvedPackage>,
+    pub source_map: SourceMap,
+}
+
+/// Fully resolved graph of WIT packages, interfaces, worlds, and types in flat arenas.
+pub struct Resolve {
+    pub types: Vec<TypeDef>,
+    pub interfaces: Vec<Interface>,
+    pub worlds: Vec<World>,
+    pub packages: Vec<Package>,
+    /// O(1) lookup from canonical package name (`"ns:name"` or `"ns:name@ver"`) to `PackageId`.
+    pub package_names: std.SecureMap<str, PackageId>,
+    /// Explicitly activated `@unstable(feature = ...)` feature names.
+    pub features: std.SecureMap<str, bool>,
+    /// When `true`, all `@unstable` items are included regardless of `features`.
+    pub all_features: bool,
+    /// Accumulated virtual source map for accurate diagnostics.
+    pub source_map: SourceMap,
+}
+
+/// Create an empty `Resolve` (with `all_features: false`, matching upstream `wit-parser`).
+pub fn Resolve.new() -> Resolve {
+    Resolve {
+        types: [],
+        interfaces: [],
+        worlds: [],
+        packages: [],
+        package_names: new_str_map<PackageId>(),
+        features: new_str_map<bool>(),
+        all_features: false,
+        source_map: SourceMap.new(),
+    }
+}
+
+/// Create an empty `Resolve` with `all_features: true` (retains all `@unstable` items).
+pub fn Resolve.new_all_features() -> Resolve {
+    let r: Resolve = Resolve.new()
+    r.all_features = true
+    r
+}
+
+/// Enable a single `@unstable(feature = name)` feature gate on `r`.
+pub fn Resolve.enable_feature(mut r: Resolve, feature: str) {
+    r.features.insert(feature.clone(), true)
+}
+
+/// Set whether all `@unstable` features are enabled on `r`.
+pub fn Resolve.set_all_features(mut r: Resolve, enabled: bool) {
+    r.all_features = enabled
+}
+
+/// Return true if an item with `stability` should be included under `r`'s active feature gates.
+pub fn Resolve.is_stability_enabled(r: Resolve, stability: Stability) -> bool {
+    match stability {
+        .Unknown => true,
+        .Stable { .. } => true,
+        .Unstable { feature, .. } => r.all_features || r.features.contains_str(feature),
+    }
+}
+
+/// Look up a resolved package by canonical string (`"ns:name"` or `"ns:name@ver"`).
+pub fn Resolve.find_package(r: Resolve, canonical_name: str) -> Option<PackageId> {
+    r.package_names.get_cloned_str(canonical_name)
+}
+
+/// Look up an interface by `(package_id, iface_name)`.
+pub fn Resolve.find_interface(r: Resolve, pkg_id: PackageId, iface_name: str) -> Option<InterfaceId> {
+    if pkg_id.index >= r.packages.len() { return .None }
+    r.packages[pkg_id.index].interfaces.get_cloned_str(iface_name)
+}
+
+/// Look up a world by `(package_id, world_name)`.
+pub fn Resolve.find_world(r: Resolve, pkg_id: PackageId, world_name: str) -> Option<WorldId> {
+    if pkg_id.index >= r.packages.len() { return .None }
+    r.packages[pkg_id.index].worlds.get_cloned_str(world_name)
+}
+
+/// Compute the canonical interface ID string (`ns:pkg/iface[@ver]`) for a named interface.
+pub fn Resolve.id_of(r: Resolve, iface_id: InterfaceId) -> Option<str> {
+    if iface_id.index >= r.interfaces.len() { return .None }
+    let iface: view Interface = r.interfaces[iface_id.index]
+    let .Some(iname) = iface.name else { return .None }
+    let .Some(pkg_id) = iface.package else { return .None }
+    if pkg_id.index >= r.packages.len() { return .None }
+    .Some(r.packages[pkg_id.index].name.interface_id(iname))
+}
+
+/// Return true if `borrow<id>` is represented as a pointer-sized rep within `world_id`
+/// (i.e. the resource is owned by an interface exported by `world_id`).
+pub fn Resolve.borrow_is_rep(r: Resolve, world_id: WorldId, type_id: TypeId) -> bool {
+    if world_id.index >= r.worlds.len() || type_id.index >= r.types.len() {
+        return false
+    }
+    let cur: u64 = type_id.index
+    let steps: u64 = 0u64
+    while steps < MAX_DEPTH && cur < r.types.len() {
+        match r.types[cur].kind {
+            .Type(.Id(next_id)) => {
+                cur = next_id.index
+                steps += 1u64
+            }
+            _ => break,
+        }
+    }
+    if cur >= r.types.len() { return false }
+    let owner_iface: InterfaceId = match r.types[cur].owner {
+        .Interface(iid) => iid,
+        _ => return false,
+    }
+    let w: view World = r.worlds[world_id.index]
+    for entry in w.exports.values_view() {
+        if entry.item is .Interface { id, .. } {
+            if id.index == owner_iface.index {
+                return true
+            }
+        }
+    }
+    false
+}

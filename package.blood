@@ -1,0 +1,10 @@
+/// Pure Blood WebAssembly Component Model WIT IDL parser, resolver, Canonical ABI size/align
+/// calculator, canonical WIT pretty-printer, and JSON serializer.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero I/O, zero external dependencies,
+/// compatible with native LLVM targets, the Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "wit_parser"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}
