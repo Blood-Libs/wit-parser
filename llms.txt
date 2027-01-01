@@ -1,0 +1,30 @@
+# wit-parser (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) WebAssembly Component Model WIT (.wit) IDL lexer, parser, resolver, and validator
+
+- Version: v0.1.0
+- Package name: wit_parser
+- Install: `blood pkg add github:Blood-Libs/wit-parser@v0.1.0 --name wit_parser`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/wit-parser
+- Docs: https://blood-libs.github.io/wit-parser/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 1.595 ms vs Rust 2.423 ms (1.52x Rust/Blood)
+- WASM32: Blood 3.856 ms vs Rust 3.851 ms
+- Native ELF: Blood 635.8 KiB vs Rust 838.7 KiB (-24%)
+- Peak RSS: Blood 2464 KiB vs Rust 2704 KiB (-9%)
+
+## Modules (9 source files, 9979 LOC, 29 pub fn)
+- `abi.blood` (649 LOC, 2 pub fn, 10 pub types)
+- `ast.blood` (442 LOC, 1 pub fn, 30 pub types)
+- `error.blood` (180 LOC, 7 pub fn, 5 pub types)
+- `ir.blood` (817 LOC, 2 pub fn, 42 pub types)
+- `lexer.blood` (805 LOC, 10 pub fn, 2 pub types)
+- `parser.blood` (980 LOC, 2 pub fn, 0 pub types)
+- `printer.blood` (1265 LOC, 3 pub fn, 0 pub types)
+- `resolve.blood` (3031 LOC, 2 pub fn, 0 pub types)
+- `semver.blood` (257 LOC, 0 pub fn, 1 pub types)
